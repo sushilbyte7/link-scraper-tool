@@ -1,0 +1,26 @@
+{
+  "manifest_version": 3,
+  "name": "Video Link Picker to CSV",
+  "version": "1.0.0",
+  "description": "Floating video picker: turn Picker ON, click any video on a webpage, and save its data straight to selected_videos.csv.",
+  "permissions": [
+    "downloads",
+    "activeTab"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1:5000/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "Toggle Video Picker"
+  },
+  "content_scripts": [
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}

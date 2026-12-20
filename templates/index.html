@@ -1,0 +1,346 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Video Link Extractor</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+    }
+    body {
+      margin: 0;
+      padding: 2rem 1rem;
+      background: #0f172a;
+      color: #e2e8f0;
+    }
+    .container {
+      max-width: 1280px;
+      margin: 0 auto;
+    }
+    h1 {
+      margin: 0 0 0.4rem;
+      font-size: 1.75rem;
+    }
+    p.subtitle {
+      margin: 0 0 1.5rem;
+      color: #94a3b8;
+    }
+    .card {
+      background: #1e293b;
+      border: 1px solid #334155;
+      border-radius: 12px;
+      padding: 1.25rem;
+      margin-bottom: 1.25rem;
+    }
+    .row {
+      display: flex;
+      gap: 0.75rem;
+      flex-wrap: wrap;
+    }
+    input[type="url"] {
+      flex: 1 1 360px;
+      padding: 0.7rem 0.9rem;
+      border-radius: 8px;
+      border: 1px solid #475569;
+      background: #0f172a;
+      color: #f8fafc;
+      font-size: 0.95rem;
+    }
+    select, button {
+      padding: 0.7rem 1rem;
+      border-radius: 8px;
+      border: 1px solid #475569;
+      font-size: 0.95rem;
+      cursor: pointer;
+    }
+    select {
+      background: #0f172a;
+      color: #f8fafc;
+    }
+    button.primary {
+      background: #2563eb;
+      border-color: #2563eb;
+      color: #ffffff;
+      font-weight: 600;
+    }
+    button.primary:disabled {
+      opacity: 0.6;
+      cursor: not-allowed;
+    }
+    button.success {
+      background: #16a34a;
+      border-color: #16a34a;
+      color: #ffffff;
+      font-weight: 600;
+    }
+    .status {
+      margin-top: 0.85rem;
+      font-size: 0.92rem;
+      color: #cbd5e1;
+    }
+    .status.error {
+      color: #f87171;
+    }
+    .toolbar {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 1rem;
+      flex-wrap: wrap;
+      margin-bottom: 0.85rem;
+    }
+    .table-wrap {
+      overflow-x: auto;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.9rem;
+    }
+    th, td {
+      padding: 0.65rem 0.7rem;
+      border-bottom: 1px solid #334155;
+      text-align: left;
+      vertical-align: top;
+    }
+    th {
+      color: #94a3b8;
+      font-weight: 600;
+    }
+    td.url-cell {
+      word-break: break-all;
+    }
+    a {
+      color: #60a5fa;
+      text-decoration: none;
+    }
+    a:hover {
+      text-decoration: underline;
+    }
+    .badge {
+      display: inline-block;
+      padding: 0.15rem 0.5rem;
+      border-radius: 999px;
+      background: #334155;
+      color: #f1f5f9;
+      font-size: 0.78rem;
+      white-space: nowrap;
+    }
+    .hint {
+      margin-top: 0.6rem;
+      font-size: 0.82rem;
+      color: #94a3b8;
+    }
+    .hidden {
+      display: none;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <h1>Video Link Extractor</h1>
+    <p class="subtitle">Kisi bhi URL se video links nikalo aur CSV file me download karo. <a href="/api/selected/download">Download selected_videos.csv</a></p>
+
+    <div class="card">
+      <form id="extract-form" class="row">
+        <input id="url-input" type="url" placeholder="https://example.com/videos" required>
+        <select id="mode-select" aria-label="Extraction mode">
+          <option value="crawl">Deep Crawl (Har video page khol kar URL nikale - fast)</option>
+          <option value="browser">Browser Mode / Playwright (JS sites &amp; video streams pakde)</option>
+          <option value="html">HTML Page Only (single page fast scan)</option>
+          <option value="ytdlp">yt-dlp Mode (playlists, channels, video sites)</option>
+        </select>
+        <button id="extract-btn" class="primary" type="submit">Extract Links</button>
+      </form>
+      <div id="crawl-options" class="row" style="margin-top: 0.75rem;">
+        <input id="filter-input" type="text" placeholder="Optional link filter (jaise: /video, /watch)" style="flex: 1 1 280px; padding: 0.6rem 0.85rem; border-radius: 8px; border: 1px solid #475569; background: #0f172a; color: #f8fafc; font-size: 0.9rem;">
+        <input id="max-pages-input" type="number" min="1" max="100" value="20" title="Max video pages to visit" style="width: 120px; padding: 0.6rem 0.85rem; border-radius: 8px; border: 1px solid #475569; background: #0f172a; color: #f8fafc; font-size: 0.9rem;">
+      </div>
+      <div class="hint">
+        Agar video link dusre page ke andar hai to <strong>Deep Crawl</strong> ya <strong>Browser Mode</strong> use karein (max pages: 1–100). Link filter daalne par sirf matching pages hi khulenge.
+      </div>
+      <div id="status" class="status"></div>
+    </div>
+
+    <div id="results-card" class="card hidden">
+      <div class="toolbar">
+        <div id="count-label"></div>
+        <button id="download-btn" class="success" type="button">Download CSV</button>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>#</th>
+              <th>actress_name</th>
+              <th>category</th>
+              <th>movie_title</th>
+              <th>profile_image_url</th>
+              <th>video_thumbnail_url</th>
+              <th>video_title</th>
+              <th>video_page_url</th>
+              <th>video_preview_url</th>
+            </tr>
+          </thead>
+          <tbody id="results-body"></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const form = document.getElementById("extract-form");
+    const urlInput = document.getElementById("url-input");
+    const modeSelect = document.getElementById("mode-select");
+    const crawlOptions = document.getElementById("crawl-options");
+    const filterInput = document.getElementById("filter-input");
+    const maxPagesInput = document.getElementById("max-pages-input");
+    const extractBtn = document.getElementById("extract-btn");
+    const statusEl = document.getElementById("status");
+    const resultsCard = document.getElementById("results-card");
+    const resultsBody = document.getElementById("results-body");
+    const countLabel = document.getElementById("count-label");
+    const downloadBtn = document.getElementById("download-btn");
+
+    let currentUrl = "";
+    let currentVideos = [];
+
+    function updateModeUi() {
+      const showCrawl = modeSelect.value === "crawl" || modeSelect.value === "browser";
+      crawlOptions.classList.toggle("hidden", !showCrawl);
+    }
+    modeSelect.addEventListener("change", updateModeUi);
+    updateModeUi();
+
+    function setStatus(msg, isError = false) {
+      statusEl.textContent = msg;
+      statusEl.classList.toggle("error", isError);
+    }
+
+    function makeLinkCell(url) {
+      const td = document.createElement("td");
+      td.className = "url-cell";
+      if (!url) return td;
+      const a = document.createElement("a");
+      a.href = url;
+      a.target = "_blank";
+      a.rel = "noopener noreferrer";
+      a.textContent = url;
+      td.appendChild(a);
+      return td;
+    }
+
+    function renderVideos(videos) {
+      resultsBody.innerHTML = "";
+      videos.forEach((v, idx) => {
+        const tr = document.createElement("tr");
+
+        const tdIdx = document.createElement("td");
+        tdIdx.textContent = String(idx + 1);
+
+        const tdActress = document.createElement("td");
+        tdActress.textContent = v.actress_name || "";
+
+        const tdCat = document.createElement("td");
+        tdCat.textContent = v.category || "";
+
+        const tdMovie = document.createElement("td");
+        tdMovie.textContent = v.movie_title || "";
+
+        const tdTitle = document.createElement("td");
+        tdTitle.textContent = v.video_title || "";
+
+        tr.append(
+          tdIdx,
+          tdActress,
+          tdCat,
+          tdMovie,
+          makeLinkCell(v.profile_image_url),
+          makeLinkCell(v.video_thumbnail_url),
+          tdTitle,
+          makeLinkCell(v.video_page_url),
+          makeLinkCell(v.video_preview_url)
+        );
+        resultsBody.appendChild(tr);
+      });
+
+      countLabel.textContent = `Total ${videos.length} video link(s) mile`;
+      resultsCard.classList.remove("hidden");
+    }
+
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const url = urlInput.value.trim();
+      const mode = modeSelect.value;
+      const url_filter = filterInput.value.trim();
+      const max_pages = Number(maxPagesInput.value) || 20;
+
+      extractBtn.disabled = true;
+      resultsCard.classList.add("hidden");
+      setStatus(
+        mode === "crawl" || mode === "browser"
+          ? "Pages khol kar video links nikale ja rahe hain, thoda wait karein..."
+          : "Links nikale ja rahe hain, kripya intezaar karein..."
+      );
+
+      try {
+        const res = await fetch("/extract", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ url, mode, url_filter, max_pages }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          throw new Error(data.error || "Extraction failed.");
+        }
+
+        currentUrl = data.url;
+        currentVideos = data.videos || [];
+        const scanned = data.stats && data.stats.pages_scanned ? ` (${data.stats.pages_scanned} page scan hue)` : "";
+
+        if (currentVideos.length === 0) {
+          setStatus(`Is URL par koi video link nahi mila${scanned}. Browser Mode ya sahi link filter try karein.`);
+        } else {
+          setStatus(`${currentVideos.length} video link(s) successfully nikal liye gaye${scanned}.`);
+          renderVideos(currentVideos);
+        }
+      } catch (err) {
+        setStatus(err.message || "Error aaya.", true);
+      } finally {
+        extractBtn.disabled = false;
+      }
+    });
+
+    downloadBtn.addEventListener("click", async () => {
+      if (!currentVideos.length) return;
+      try {
+        const res = await fetch("/download", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ url: currentUrl, videos: currentVideos }),
+        });
+        if (!res.ok) {
+          throw new Error("CSV download failed.");
+        }
+        const blob = await res.blob();
+        const disposition = res.headers.get("Content-Disposition") || "";
+        const match = disposition.match(/filename="([^"]+)"/);
+        const filename = match ? match[1] : "videos.csv";
+
+        const link = document.createElement("a");
+        const objectUrl = URL.createObjectURL(blob);
+        link.href = objectUrl;
+        link.download = filename;
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        URL.revokeObjectURL(objectUrl);
+      } catch (err) {
+        setStatus(err.message || "CSV download fail ho gaya.", true);
+      }
+    });
+  </script>
+</body>
+</html>
