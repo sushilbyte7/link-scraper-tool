@@ -7,7 +7,7 @@ from urllib.parse import urlparse
 
 from flask import Flask, Response, jsonify, render_template, request, send_file
 
-from extractor import CSV_FIELDS, _normalize_category, extract_single_video, extract_videos
+from extractor import CSV_FIELDS, extract_single_video, extract_videos, finalize_record
 
 app = Flask(__name__)
 
@@ -16,11 +16,7 @@ _csv_lock = threading.Lock()
 
 
 def _normalize_row(item: dict) -> dict:
-    row = {}
-    for field in CSV_FIELDS:
-        val = item.get(field, "")
-        row[field] = _normalize_category(val) if field == "category" else str(val or "").strip()
-    return row
+    return {field: str(finalize_record(item).get(field, "")).strip() for field in CSV_FIELDS}
 
 
 def _read_selected_rows() -> list[dict]:

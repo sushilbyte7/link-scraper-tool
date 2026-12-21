@@ -174,9 +174,9 @@
           <thead>
             <tr>
               <th>#</th>
+              <th>studio_name</th>
               <th>actress_name</th>
               <th>category</th>
-              <th>movie_title</th>
               <th>profile_image_url</th>
               <th>video_thumbnail_url</th>
               <th>video_title</th>
@@ -246,17 +246,17 @@
         const tdCat = document.createElement("td");
         tdCat.textContent = v.category || "";
 
-        const tdMovie = document.createElement("td");
-        tdMovie.textContent = v.movie_title || "";
-
         const tdTitle = document.createElement("td");
         tdTitle.textContent = v.video_title || "";
 
+        const tdStudio = document.createElement("td");
+        tdStudio.textContent = v.studio_name || "";
+
         tr.append(
           tdIdx,
+          tdStudio,
           tdActress,
           tdCat,
-          tdMovie,
           makeLinkCell(v.profile_image_url),
           makeLinkCell(v.video_thumbnail_url),
           tdTitle,
