@@ -236,7 +236,25 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     readRows()
       .then((rows) => {
         const csvText = buildCsv(rows);
-        sendResponse({ ok: true, csvText, count: rows.length });
+        const dataUrl = `data:text/csv;charset=utf-8,${encodeURIComponent(csvText)}`;
+        chrome.downloads.download(
+          {
+            url: dataUrl,
+            filename: "selected_videos.csv",
+            saveAs: true,
+          },
+          (downloadId) => {
+            const err = chrome.runtime.lastError;
+            if (err || !downloadId) {
+              sendResponse({
+                ok: false,
+                error: err?.message || "Download canceled or blocked.",
+              });
+            } else {
+              sendResponse({ ok: true, count: rows.length, downloadId });
+            }
+          }
+        );
       })
       .catch((err) => sendResponse({ ok: false, error: err?.message || "Export failed." }));
     return true;

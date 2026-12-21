@@ -865,6 +865,90 @@
       return rec;
     }
 
+    // KVS wp-card / wp-vi detail page (e.g., watchporn.to/video/176990/...)
+    const wpVi = doc.querySelector(".wp-vi");
+    const isWatchPorn = Boolean(wpVi) || (/watchporn\.to$/i.test(normHost(pageUrl)) && /\/video\/\d+/i.test(pageUrl));
+    if (isWatchPorn) {
+      const root = wpVi || doc;
+      const studioLink = root.querySelector('.wp-studio[href*="/sites/"]');
+      if (studioLink) {
+        try {
+          const parts = new URL(absUrl(studioLink.getAttribute("href"), pageUrl)).pathname.split("/").filter(Boolean);
+          if (parts.length >= 2 && parts[0].toLowerCase() === "sites") {
+            rec.studio_name = parts[1].toLowerCase().replace(/[^a-z0-9]+/g, "");
+          }
+        } catch {
+          // ignore
+        }
+      }
+      if (!rec.studio_name) {
+        const sb = root.querySelector(".wp-studio b, .wp-studio__t b");
+        const slug = cleanText(sb?.textContent || "").toLowerCase().replace(/[^a-z0-9]+/g, "");
+        if (slug) rec.studio_name = slug;
+      }
+
+      if (hint.actress_href && !rec._model_profile_url) {
+        rec._model_profile_url = absUrl(hint.actress_href, pageUrl);
+      }
+      if (!rec.actress_name) {
+        for (const a of root.querySelectorAll('a[href*="/models/"]')) {
+          const href = a.getAttribute("href") || "";
+          const txt = cleanText(a.textContent);
+          if (!txt || /^(pornstars|models|all\s*→)$/i.test(txt)) continue;
+          if (/\/models\/[^/]+\/?$/i.test(href)) {
+            rec.actress_name = txt;
+            if (!rec._model_profile_url) rec._model_profile_url = absUrl(href, pageUrl);
+            break;
+          }
+        }
+      }
+
+      if (!rec.video_title) {
+        let rawTitle = cleanText(doc.querySelector("h1.wp-vi__title, h1")?.textContent || doc.title);
+        if (rec.actress_name && rawTitle.toLowerCase().startsWith(`${rec.actress_name.toLowerCase()} - `)) {
+          rawTitle = rawTitle.slice(rec.actress_name.length + 3).trim();
+        }
+        rec.video_title = rawTitle;
+      }
+
+      const cats = Array.from(root.querySelectorAll('a[href*="/categories/"]'))
+        .map((a) => cleanText(a.textContent))
+        .filter((t) => t && !/^(categories|all\s*→)$/i.test(t));
+      const tags = cats.length
+        ? cats
+        : Array.from(root.querySelectorAll('.wp-tags a[href*="/tags/"], a[href*="/tags/"]'))
+            .map((a) => cleanText(a.textContent).replace(/^#/, ""));
+      rec.category = pickSingleCategory(tags, ld, doc);
+
+      const ogImg =
+        doc.querySelector('meta[property="og:image"]')?.content ||
+        doc.querySelector('meta[name="twitter:image"]')?.content ||
+        "";
+      if (ogImg && !/\/logo/i.test(ogImg)) {
+        rec.video_thumbnail_url = absUrl(ogImg, pageUrl) || rec.video_thumbnail_url;
+      }
+
+      if (!rec.video_preview_url) {
+        const vidMatch = pageUrl.match(/\/video\/(\d+)\//i);
+        if (vidMatch) {
+          const vidId = vidMatch[1];
+          for (const el of doc.querySelectorAll("[data-preview]")) {
+            const dp = el.getAttribute("data-preview") || "";
+            if (dp.includes(`/${vidId}_preview.mp4`)) {
+              rec.video_preview_url = absUrl(dp, pageUrl);
+              break;
+            }
+          }
+        }
+      }
+
+      if (hint.profile_image_url) {
+        rec.profile_image_url = hint.profile_image_url;
+      }
+
+      return rec;
+    }
+
     // Generic video page extraction (also supports WordPress video-elements sites like mysislovesme.com, brattysisters.com)
     const detailTags = Array.from(
       doc.querySelectorAll('.single-keywords-nav a[href*="/keyword/"], .entry-footer .tags-links a[rel="tag"], a[href*="/category/"], a[rel="tag"]')
@@ -1009,6 +1093,8 @@
     if (target.closest('a[rel="next"], a[rel="prev"], a[aria-label*="next" i], a[aria-label*="prev" i], nav[aria-label*="pagination" i], [class*="pagination"] a')) {
       return null;
     }
+    const wpKvsCard = target.closest("div.wp-card");
+    if (wpKvsCard && wpKvsCard.querySelector('a[href*="/video/"]')) return wpKvsCard;
     const p1Card = target.closest("div.list-block-grid-child-container");
     if (p1Card) return p1Card;
     const wpCard = target.closest("div.post, article.post");
@@ -1047,6 +1133,7 @@
     const pageUrl = vidLink ? absUrl(vidLink.getAttribute("href")) : location.href;
 
     let title =
+      cleanText(el.querySelector?.("a.wp-ctitle")?.textContent || "") ||
       cleanText(el.querySelector?.(".vcard-title")?.textContent || "") ||
       vidLink?.getAttribute("title") ||
       cleanText(
@@ -1067,9 +1154,11 @@
     }
 
     const mbEl = el.querySelector?.("[data-mediabook-src]") || el.closest?.("[data-mediabook-src]");
+    const dpEl = el.querySelector?.("[data-preview]");
     const videoEl = el.querySelector?.("video");
     const previewUrl =
       mbEl?.getAttribute("data-mediabook-src") ||
+      dpEl?.getAttribute("data-preview") ||
       videoEl?.currentSrc ||
       videoEl?.getAttribute("src") ||
       videoEl?.getAttribute("data-src") ||
@@ -1082,7 +1171,7 @@
     const thumbUrl = getImgSrc(img) || extractBgImageUrl(el.querySelector?.(".vjs-poster"), location.href);
 
     const modelLink = el.querySelector?.(
-      'a.content-pane-performer.model, a[href*="/model/profile/"], a[href*="/model/"], .starrings-below .actors a, a.cast-pill--f, a.cat-links.card__subtitle'
+      '.wp-perf a[href*="/models/"], a.content-pane-performer.model, a[href*="/model/profile/"], a[href*="/model/"], .starrings-below .actors a, a.cast-pill--f, a.cat-links.card__subtitle'
     );
     const vcardModel = el.querySelector?.(".vcard-views");
     const actressName = cleanText(modelLink?.textContent || vcardModel?.textContent || "")
@@ -1090,10 +1179,14 @@
       .trim();
     const actressHref = modelLink?.getAttribute("href") || "";
     const vcardSeries = cleanText(el.querySelector?.(".vcard-series")?.textContent || "");
+    const wpAvatarEl = el.querySelector?.('img.wp-av[src*="/models/"]');
+    const wpAvatarRaw = wpAvatarEl ? absUrl(getImgSrc(wpAvatarEl), location.href) : "";
+    const profileImageUrl = wpAvatarRaw ? wpAvatarRaw.replace(/_w96\.webp(\?.*)?$/i, "_w240.webp$1") : "";
 
     return {
       actress_name: actressName,
       actress_href: actressHref,
+      profile_image_url: profileImageUrl,
       category: vcardSeries ? normalizeCategory(vcardSeries) : DEFAULT_CATEGORY,
       video_thumbnail_url: absUrl(thumbUrl),
       video_title: cleanText(title),
@@ -1140,6 +1233,24 @@
     );
   }
 
+  async function findPsmcdnProfileImage(slug) {
+    if (!slug) return "";
+    const underSlug = slug.replace(/-/g, "_");
+    const base = "https://imgt.psmcdn.net/cdn-cgi/image/width=840,quality=92,format=webp";
+    const paths = [
+      `tsv4/model/profiles/${underSlug}.jpg`,
+      `tour/sfw/model/profiles/${underSlug}.jpg`,
+      `tsv4/model/profiles/${underSlug}_v2.jpg`,
+      `tsv4/model/profiles/${underSlug}_v3.jpg`,
+    ];
+    for (const path of paths) {
+      const candidate = `${base}/${path}`;
+      const check = await sendMsg({ type: "CHECK_IMAGE", url: candidate });
+      if (check?.ok) return candidate;
+    }
+    return "";
+  }
+
   async function enrichFromSisterSites(rec) {
     const host = normHost(rec.video_page_url);
     const slug = slugify(rec.actress_name);
@@ -1162,23 +1273,19 @@
         }
       }
       if (isPlaceholderImage(rec.profile_image_url)) {
-        const underSlug = slug.replace(/-/g, "_");
-        const base = "https://imgt.psmcdn.net/cdn-cgi/image/width=420,quality=89,format=webp";
-        const paths = [
-          `tsv4/model/profiles/${underSlug}.jpg`,
-          `tour/sfw/model/profiles/${underSlug}.jpg`,
-          `tsv4/model/profiles/${underSlug}_v2.jpg`,
-          `tsv4/model/profiles/${underSlug}_v3.jpg`,
-        ];
-        for (const path of paths) {
-          const candidate = `${base}/${path}`;
-          const check = await sendMsg({ type: "CHECK_IMAGE", url: candidate });
-          if (check?.ok) {
-            rec.profile_image_url = candidate;
-            break;
-          }
-        }
+        const cdnProfile = await findPsmcdnProfileImage(slug);
+        if (cdnProfile) rec.profile_image_url = cdnProfile;
       }
+    }
+
+    // Upgrade low-res watchporn.to model avatars (max 240px) with crisp 840px psmcdn portraits when available.
+    if (
+      slug &&
+      (isPlaceholderImage(rec.profile_image_url) ||
+        /watchporn\.to\/contents\/models\/\d+\/s\d+_w(?:96|240)\.webp/i.test(rec.profile_image_url || ""))
+    ) {
+      const hdProfile = await findPsmcdnProfileImage(slug);
+      if (hdProfile) rec.profile_image_url = hdProfile;
     }
 
     // 2. TeamSkeet /verify/movies/ missing real preview mp4 -> check paired WP /tag/{slug}/
@@ -1320,12 +1427,23 @@
       const mFetched = await fetchPageHtml(mUrl);
       if (mFetched?.ok && mFetched.html) {
         const mDoc = new DOMParser().parseFromString(mFetched.html, "text/html");
-        const picEl = mDoc.querySelector(
-          'img.model-profile-pic, img[alt^="Profile photo of"], img[src*="/models/"]'
-        );
+        let picEl = mDoc.querySelector('img.model-profile-pic, img[alt^="Profile photo of"]');
+        if (!picEl && record.actress_name) {
+          const targetAlt = cleanText(record.actress_name).toLowerCase();
+          for (const candidate of mDoc.querySelectorAll('img[src*="/models/"]')) {
+            if (cleanText(candidate.getAttribute("alt") || "").toLowerCase() === targetAlt) {
+              picEl = candidate;
+              break;
+            }
+          }
+        }
+        if (!picEl) {
+          picEl = mDoc.querySelector('img[src*="/models/"]');
+        }
         const picSrc = getImgSrc(picEl);
         if (picSrc) {
-          record.profile_image_url = absUrl(picSrc, mFetched.finalUrl || mUrl);
+          const absPic = absUrl(picSrc, mFetched.finalUrl || mUrl);
+          record.profile_image_url = absPic.replace(/_w96\.webp(\?.*)?$/i, "_w240.webp$1");
         } else {
           modelPhotoMissingReason = "model photo element not found";
         }
@@ -1466,21 +1584,13 @@
     saveFromHint({ video_page_url: location.href });
   });
   dlBtn.addEventListener("click", async () => {
+    setStatus("Opening save dialog...");
     const res = await sendMsg({ type: "EXPORT_CSV" });
     if (!res?.ok) {
       setStatus(res?.error || "CSV export failed.", "err");
       return;
     }
-    const blob = new Blob([res.csvText], { type: "text/csv;charset=utf-8;" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = "selected_videos.csv";
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    URL.revokeObjectURL(url);
-    setStatus(`Downloaded selected_videos.csv (${res.count} rows).`, "ok");
+    setStatus(`Saved selected_videos.csv (${res.count} rows).`, "ok");
   });
   clearBtn.addEventListener("click", async () => {
     const res = await sendMsg({ type: "CLEAR_SELECTED" });

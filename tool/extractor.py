@@ -90,7 +90,7 @@ def _title_tokens(text: str) -> set[str]:
     return {w for w in re.sub(r"[^a-z0-9\s]+", " ", _clean_text(text).lower()).split() if len(w) >= 3}
 
 
-_PSMCDN_PROFILE_BASE = "https://imgt.psmcdn.net/cdn-cgi/image/width=420,quality=89,format=webp"
+_PSMCDN_PROFILE_BASE = "https://imgt.psmcdn.net/cdn-cgi/image/width=840,quality=92,format=webp"
 _PSMCDN_PROFILE_PATHS = (
     "tsv4/model/profiles/{slug}.jpg",
     "tour/sfw/model/profiles/{slug}.jpg",
@@ -1116,6 +1116,167 @@ def _enrich_edgecms_detail(entry: dict, html_text: str, page_url: str, session: 
     return rec
 
 
+def _upgrade_watchporn_avatar(url: str) -> str:
+    raw = str(url or "").strip()
+    if not raw:
+        return ""
+    return re.sub(r"_w96\.webp(\?.*)?$", r"_w240.webp\1", raw, flags=re.I)
+
+
+def _extract_watchporn_studio(soup: BeautifulSoup, page_url: str) -> str:
+    studio_link = soup.select_one('.wp-studio[href*="/sites/"]')
+    if studio_link and studio_link.get("href"):
+        parts = [p for p in urlparse(studio_link["href"]).path.split("/") if p]
+        if len(parts) >= 2 and parts[0].lower() == "sites":
+            return re.sub(r"[^a-z0-9]+", "", parts[1].lower())
+    studio_b = soup.select_one(".wp-studio b, .wp-studio__t b")
+    if studio_b:
+        name = re.sub(r"[^a-z0-9]+", "", _clean_text(studio_b.get_text(" ", strip=True)).lower())
+        if name:
+            return name
+    return extract_studio_name(page_url)
+
+
+def _extract_watchporn_cards(base_url: str, soup: BeautifulSoup, url_filter: str = "") -> list[dict]:
+    """Parse KVS wp-card listings (e.g., watchporn.to/sites/brattysis/)."""
+    filters = [f.strip().lower() for f in url_filter.split(",") if f.strip()]
+    results: list[dict] = []
+    seen: set[str] = set()
+
+    for card in soup.select("div.wp-card"):
+        link = card.select_one('a.wp-card__link[href*="/video/"], a[href*="/video/"]')
+        if not link:
+            continue
+        page_url = urljoin(base_url, link["href"])
+        if page_url in seen:
+            continue
+        if filters and not any(f in page_url.lower() for f in filters):
+            continue
+        seen.add(page_url)
+
+        title_el = card.select_one("a.wp-ctitle")
+        title = _clean_text((title_el.get_text(" ", strip=True) if title_el else "") or link.get("title") or "")
+
+        img = card.select_one("img.thumb, img[data-preview], img")
+        preview_raw = (img.get("data-preview") or "").strip() if img else ""
+        preview_url = urljoin(base_url, preview_raw) if preview_raw else ""
+        raw_thumb = _img_src(img)
+        thumb_url = urljoin(base_url, raw_thumb) if raw_thumb else ""
+
+        actor_a = card.select_one('.wp-perf a[href*="/models/"]')
+        actress_name = _clean_text(actor_a.get_text(" ", strip=True)) if actor_a else ""
+        actress_href = urljoin(base_url, actor_a["href"]) if actor_a and actor_a.get("href") else ""
+
+        avatar_el = card.select_one('img.wp-av[src*="/models/"]')
+        profile_url = _upgrade_watchporn_avatar(urljoin(base_url, _img_src(avatar_el))) if avatar_el and _img_src(avatar_el) else ""
+
+        site_slug = ""
+        path_parts = [p for p in urlparse(base_url).path.split("/") if p]
+        if len(path_parts) >= 2 and path_parts[0].lower() == "sites":
+            site_slug = re.sub(r"[^a-z0-9]+", "", path_parts[1].lower())
+
+        results.append(
+            {
+                "record": _make_record(
+                    studio_name=site_slug,
+                    actress_name=actress_name,
+                    profile_image_url=profile_url,
+                    video_thumbnail_url=thumb_url,
+                    video_title=title,
+                    video_page_url=page_url,
+                    video_preview_url=preview_url,
+                ),
+                "actress_href": actress_href,
+            }
+        )
+
+    return results
+
+
+def _enrich_watchporn_detail(entry: dict, html_text: str, page_url: str, session: requests.Session | None = None) -> dict:
+    soup = BeautifulSoup(html_text, "lxml")
+    rec = dict(entry["record"])
+    ld = _parse_ld_json_video(soup)
+
+    vi = soup.select_one(".wp-vi") or soup
+    model_url = entry.get("actress_href") or ""
+    if not rec["actress_name"]:
+        for a in vi.select('a[href*="/models/"]'):
+            href = (a.get("href") or "").strip()
+            txt = _clean_text(a.get_text(" ", strip=True))
+            if not txt or txt.lower() in ("pornstars", "models", "all →"):
+                continue
+            if re.search(r"/models/[^/]+/?$", urlparse(href).path):
+                rec["actress_name"] = txt
+                if not model_url:
+                    model_url = urljoin(page_url, href)
+                break
+
+    if not rec["video_title"]:
+        h1 = soup.select_one("h1.wp-vi__title, h1")
+        raw_title = _clean_text(h1.get_text(" ", strip=True) if h1 else (soup.title.string if soup.title and soup.title.string else ""))
+        if rec["actress_name"] and raw_title.lower().startswith(rec["actress_name"].lower() + " - "):
+            raw_title = raw_title[len(rec["actress_name"]) + 3 :].strip()
+        rec["video_title"] = raw_title
+
+    cat_texts = [
+        _clean_text(a.get_text(" ", strip=True))
+        for a in vi.select('a[href*="/categories/"]')
+        if _clean_text(a.get_text(" ", strip=True)).lower() not in ("categories", "all →")
+    ]
+    if not cat_texts:
+        cat_texts = [
+            _clean_text(a.get_text(" ", strip=True)).lstrip("#")
+            for a in vi.select('.wp-tags a[href*="/tags/"], a[href*="/tags/"]')
+        ]
+    rec["category"] = _pick_single_category(cat_texts, ld=ld, soup=soup)
+
+    og_img = soup.find("meta", property="og:image") or soup.find("meta", attrs={"name": "twitter:image"})
+    if og_img and og_img.get("content") and "/logo" not in og_img["content"].lower():
+        rec["video_thumbnail_url"] = urljoin(page_url, og_img["content"].strip())
+
+    # If saving directly from a watch page without a card preview hint, only match this video's ID.
+    if not rec["video_preview_url"]:
+        vid_match = re.search(r"/video/(\d+)/", urlparse(page_url).path)
+        if vid_match:
+            vid_id = vid_match.group(1)
+            for el in soup.select("[data-preview]"):
+                dp = (el.get("data-preview") or "").strip()
+                if f"/{vid_id}_preview.mp4" in dp:
+                    rec["video_preview_url"] = urljoin(page_url, dp)
+                    break
+
+    if model_url and _is_placeholder_image(rec.get("profile_image_url")):
+        client = session or requests
+        try:
+            mr = client.get(model_url, headers=HEADERS, timeout=12)
+            if mr.ok:
+                msoup = BeautifulSoup(mr.text, "lxml")
+                target_alt = rec["actress_name"].lower()
+                for im in msoup.select('img[src*="/models/"]'):
+                    alt = _clean_text(im.get("alt") or "").lower()
+                    if target_alt and alt == target_alt:
+                        src = _img_src(im)
+                        if src:
+                            rec["profile_image_url"] = _upgrade_watchporn_avatar(urljoin(mr.url, src))
+                            break
+        except Exception:
+            pass
+
+    # Upgrade low-res watchporn.to model avatars (max 240px) with crisp 840px psmcdn portraits when available.
+    slug = _slugify(rec.get("actress_name", ""))
+    if slug and (
+        _is_placeholder_image(rec.get("profile_image_url"))
+        or re.search(r"watchporn\.to/contents/models/\d+/s\d+_w(?:96|240)\.webp", rec.get("profile_image_url") or "", re.I)
+    ):
+        hd_profile = _find_psmcdn_profile_image(slug, session or requests)
+        if hd_profile:
+            rec["profile_image_url"] = hd_profile
+
+    rec["studio_name"] = _extract_watchporn_studio(soup, page_url) or rec.get("studio_name") or extract_studio_name(page_url)
+    return rec
+
+
 def extract_from_html(url: str, html_text: str | None = None, session: requests.Session | None = None) -> list[dict]:
     if html_text is None:
         client = session or requests
@@ -1145,6 +1306,11 @@ def extract_from_html(url: str, html_text: str | None = None, session: requests.
     if edge_cards:
         return [entry["record"] for entry in edge_cards]
 
+    # Site-specific fast path for KVS wp-card listings (e.g., watchporn.to/sites/brattysis/)
+    wp_kvs_cards = _extract_watchporn_cards(url, soup)
+    if wp_kvs_cards:
+        return [entry["record"] for entry in wp_kvs_cards]
+
     # Single Project1 video detail page
     if soup.select_one('[data-detail-title="true"]') or soup.select_one("div.tag-section a.tag-link"):
         rec = _enrich_project1_detail(
@@ -1170,6 +1336,12 @@ def extract_from_html(url: str, html_text: str | None = None, session: requests.
     # Single EdgeCMS / Nubiles detail page (e.g., brattysis.com/video/watch/...)
     if soup.select_one("video.vjs-tech") or soup.select_one('a.content-pane-performer.model') or "/video/watch/" in url.lower():
         rec = _enrich_edgecms_detail({"record": _make_record(video_page_url=url)}, html_text, url, session=session)
+        if rec["video_title"] or rec["video_preview_url"]:
+            return [rec]
+
+    # Single KVS wp-vi detail page (e.g., watchporn.to/video/176990/...)
+    if soup.select_one(".wp-vi") or ("watchporn.to" in urlparse(url).netloc.lower() and "/video/" in url.lower()):
+        rec = _enrich_watchporn_detail({"record": _make_record(video_page_url=url)}, html_text, url, session=session)
         if rec["video_title"] or rec["video_preview_url"]:
             return [rec]
 
@@ -1311,6 +1483,22 @@ def extract_by_crawling(url: str, max_pages: int = 20, url_filter: str = "") -> 
             except Exception:
                 items.append(finalize_record(entry["record"]))
         return items, {"pages_scanned": pages_scanned, "candidate_links": len(edge_cards)}
+
+    # KVS wp-card crawl (e.g., watchporn.to/sites/brattysis/)
+    wp_kvs_cards = _extract_watchporn_cards(resp.url, soup, url_filter=url_filter)
+    if wp_kvs_cards:
+        items = []
+        pages_scanned = 1
+        for entry in wp_kvs_cards[:max_pages]:
+            detail_url = entry["record"]["video_page_url"]
+            try:
+                page_resp = session.get(detail_url, headers=HEADERS, timeout=15)
+                page_resp.raise_for_status()
+                pages_scanned += 1
+                items.append(finalize_record(_enrich_watchporn_detail(entry, page_resp.text, page_resp.url, session=session)))
+            except Exception:
+                items.append(finalize_record(entry["record"]))
+        return items, {"pages_scanned": pages_scanned, "candidate_links": len(wp_kvs_cards)}
 
     items = []
     seen: set[str] = set()
