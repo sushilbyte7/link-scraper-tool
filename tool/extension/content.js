@@ -9,6 +9,7 @@
   const DEFAULT_CATEGORY = "Uncategorized";
   const STORAGE_KEY = "vlp_selected_videos";
   const PICKER_KEY = "vlp_picker_on";
+  const HIDDEN_KEY = "vlp_widget_hidden";
 
   const CSV_FIELDS = [
     "studio_name",
@@ -106,12 +107,12 @@
   let pickerOn = false;
   let hoveredEl = null;
   let minimized = false;
-  let hidden = false;
+  let hidden = true;
 
   const host = document.createElement("div");
   host.id = HOST_ID;
   host.style.cssText =
-    "all: initial; position: fixed; right: 16px; bottom: 16px; z-index: 2147483647; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;";
+    "all: initial; display: none; position: fixed; right: 16px; bottom: 16px; z-index: 2147483647; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;";
   const shadow = host.attachShadow({ mode: "open" });
 
   shadow.innerHTML = `
@@ -235,6 +236,97 @@
       .btn.full {
         grid-column: span 2;
       }
+      .btn:disabled {
+        opacity: 0.45;
+        cursor: not-allowed;
+      }
+      .btn.warn {
+        background: #7c2d12;
+        border-color: #c2410c;
+        color: #ffedd5;
+      }
+      .btn.warn:hover:not(:disabled) {
+        background: #9a3412;
+      }
+      .meta-btn {
+        background: transparent;
+        border: none;
+        padding: 0;
+        color: #cbd5e1;
+        font-size: 11.5px;
+        cursor: pointer;
+        display: flex;
+        align-items: center;
+        gap: 6px;
+      }
+      .meta-btn:hover {
+        color: #fff;
+      }
+      .saved-list {
+        max-height: 170px;
+        overflow-y: auto;
+        border: 1px solid #334155;
+        border-radius: 8px;
+        background: #0f172a;
+        display: flex;
+        flex-direction: column;
+      }
+      .saved-list.collapsed {
+        display: none;
+      }
+      .saved-empty {
+        padding: 8px;
+        color: #64748b;
+        font-size: 11px;
+        text-align: center;
+      }
+      .saved-item {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        padding: 6px 8px;
+        border-bottom: 1px solid #1e293b;
+      }
+      .saved-item:last-child {
+        border-bottom: none;
+      }
+      .saved-info {
+        flex: 1;
+        min-width: 0;
+      }
+      .saved-title {
+        font-size: 11px;
+        font-weight: 600;
+        color: #f1f5f9;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .saved-sub {
+        font-size: 10px;
+        color: #94a3b8;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .del-btn {
+        background: transparent;
+        border: 1px solid #475569;
+        color: #fca5a5;
+        width: 22px;
+        height: 22px;
+        border-radius: 5px;
+        cursor: pointer;
+        font-size: 13px;
+        line-height: 1;
+        flex-shrink: 0;
+        padding: 0;
+      }
+      .del-btn:hover {
+        background: #7f1d1d;
+        border-color: #ef4444;
+        color: #fff;
+      }
       .status {
         font-size: 11px;
         line-height: 1.35;
@@ -260,11 +352,16 @@
       <div class="body" id="body">
         <button class="pick-btn" id="pick-btn">Picker: OFF (Alt+P)</button>
         <div class="meta">
-          <span>Saved (Standalone)</span>
+          <button type="button" class="meta-btn" id="list-toggle" title="Show/hide saved rows">
+            <span id="list-arrow">▸</span>
+            <span>Saved rows</span>
+          </button>
           <span class="count-badge" id="count">0</span>
         </div>
+        <div class="saved-list collapsed" id="saved-list"></div>
         <div class="actions">
           <button class="btn full" id="page-btn">+ Add Current Page</button>
+          <button class="btn full warn" id="undo-btn" disabled>Undo Last</button>
           <button class="btn primary" id="dl-btn">Download CSV</button>
           <button class="btn" id="clear-btn">Clear</button>
         </div>
@@ -281,11 +378,71 @@
   const minBtn = shadow.getElementById("min-btn");
   const closeBtn = shadow.getElementById("close-btn");
   const pickBtn = shadow.getElementById("pick-btn");
+  const listToggle = shadow.getElementById("list-toggle");
+  const listArrow = shadow.getElementById("list-arrow");
+  const savedListEl = shadow.getElementById("saved-list");
   const countEl = shadow.getElementById("count");
   const pageBtn = shadow.getElementById("page-btn");
+  const undoBtn = shadow.getElementById("undo-btn");
   const dlBtn = shadow.getElementById("dl-btn");
   const clearBtn = shadow.getElementById("clear-btn");
   const statusEl = shadow.getElementById("status");
+  let listOpen = false;
+  let savedRows = [];
+
+  function rowKey(row) {
+    return String(row?.video_page_url || row?.video_preview_url || "").trim().toLowerCase();
+  }
+
+  function renderSavedList(rows) {
+    savedRows = Array.isArray(rows) ? rows : [];
+    countEl.textContent = String(savedRows.length);
+    undoBtn.disabled = savedRows.length === 0;
+    savedListEl.innerHTML = "";
+    if (savedRows.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "saved-empty";
+      empty.textContent = "No videos saved yet.";
+      savedListEl.appendChild(empty);
+      return;
+    }
+    // Show newest saved rows at the top so wrong clicks are easy to remove.
+    for (let i = savedRows.length - 1; i >= 0; i--) {
+      const r = savedRows[i];
+      const item = document.createElement("div");
+      item.className = "saved-item";
+
+      const info = document.createElement("div");
+      info.className = "saved-info";
+      const title = document.createElement("div");
+      title.className = "saved-title";
+      title.textContent = r.video_title || "Untitled Video";
+      title.title = r.video_title || "";
+      const sub = document.createElement("div");
+      sub.className = "saved-sub";
+      sub.textContent = [r.actress_name, r.studio_name].filter(Boolean).join(" · ");
+      info.append(title, sub);
+
+      const del = document.createElement("button");
+      del.type = "button";
+      del.className = "del-btn";
+      del.textContent = "×";
+      del.title = "Remove this row";
+      del.addEventListener("click", async () => {
+        const res = await sendMsg({ type: "REMOVE_BY_KEY", key: rowKey(r) });
+        if (res?.ok && res.data) {
+          renderSavedList(res.data.rows || []);
+          const name = res.data.removed?.video_title || "Row";
+          setStatus(`Removed: ${name}`, "warn");
+        } else {
+          setStatus(res?.error || "Remove failed.", "err");
+        }
+      });
+
+      item.append(info, del);
+      savedListEl.appendChild(item);
+    }
+  }
 
   function cleanText(text) {
     return String(text ?? "").replace(/\s+/g, " ").trim();
@@ -348,23 +505,161 @@
     return DEFAULT_CATEGORY;
   }
 
-  function parseLdJsonVideo(doc) {
+  function getImgSrc(img) {
+    if (!img) return "";
+    for (const attr of ["data-src", "data-lazy-src", "data-original", "src"]) {
+      const val = (img.getAttribute?.(attr) || "").trim();
+      if (val && !/^data:/i.test(val)) return val;
+    }
+    const cur = (img.currentSrc || "").trim();
+    if (cur && !/^data:/i.test(cur)) return cur;
+    for (const attr of ["data-srcset", "srcset"]) {
+      const raw = (img.getAttribute?.(attr) || "").trim();
+      if (raw) {
+        const first = raw.split(",")[0].trim().split(/\s+/)[0];
+        if (first && !/^data:/i.test(first)) return first;
+      }
+    }
+    return "";
+  }
+
+  function iterLdJsonObjects(doc) {
+    const out = [];
     for (const script of doc.querySelectorAll('script[type="application/ld+json"]')) {
       const raw = script.textContent || "";
       if (!raw.trim()) continue;
       try {
         const data = JSON.parse(raw);
-        const list = Array.isArray(data) ? data : [data];
-        for (const obj of list) {
-          if (obj && typeof obj === "object" && obj["@type"] === "VideoObject") {
-            return obj;
+        const stack = Array.isArray(data) ? [...data] : [data];
+        while (stack.length) {
+          const obj = stack.shift();
+          if (!obj || typeof obj !== "object") continue;
+          if (Array.isArray(obj["@graph"])) {
+            stack.push(...obj["@graph"]);
           }
+          out.push(obj);
         }
       } catch {
         // Ignore invalid JSON-LD blocks.
       }
     }
+    return out;
+  }
+
+  function parseLdJsonVideo(doc) {
+    for (const obj of iterLdJsonObjects(doc)) {
+      const t = obj["@type"];
+      if (t === "VideoObject" || (Array.isArray(t) && t.includes("VideoObject"))) {
+        return obj;
+      }
+    }
     return null;
+  }
+
+  function extractLdJsonThumbnail(doc) {
+    for (const obj of iterLdJsonObjects(doc)) {
+      let thumb = obj.thumbnailUrl;
+      if (Array.isArray(thumb) && thumb.length) thumb = thumb[0];
+      if (typeof thumb === "string" && thumb.trim() && !/^data:/i.test(thumb.trim())) {
+        return thumb.trim();
+      }
+    }
+    return "";
+  }
+
+  async function extractNv5Media(doc, pageUrl) {
+    const shell = doc.querySelector?.(".nv5-shell[data-nv5]");
+    if (!shell) return { videoUrl: "", posterUrl: "" };
+    let cfg;
+    try {
+      cfg = JSON.parse(shell.getAttribute("data-nv5") || "{}");
+    } catch {
+      return { videoUrl: "", posterUrl: "" };
+    }
+    const postId = String(cfg.post || "").trim();
+
+    if (cfg.endpoint) {
+      const url = absUrl(cfg.endpoint, pageUrl);
+      if (url) {
+        const res = await sendMsg({ type: "FETCH_HTML", url });
+        if (res?.ok && res.html) {
+          try {
+            const data = JSON.parse(res.html);
+            if (data.video_url || data.poster) {
+              return {
+                videoUrl: absUrl(data.video_url, pageUrl),
+                posterUrl: absUrl(data.poster, pageUrl),
+              };
+            }
+          } catch {
+            // Fall through to manifest.
+          }
+        }
+      }
+    }
+
+    if (cfg.manifest && postId) {
+      const url = absUrl(cfg.manifest, pageUrl);
+      if (url) {
+        const res = await sendMsg({ type: "FETCH_HTML", url });
+        if (res?.ok && res.html) {
+          try {
+            const data = JSON.parse(res.html);
+            const rec = data?.records?.[postId] || {};
+            if (rec.video_url || rec.poster) {
+              return {
+                videoUrl: absUrl(rec.video_url, pageUrl),
+                posterUrl: absUrl(rec.poster, pageUrl),
+              };
+            }
+          } catch {
+            // Ignore malformed manifest.
+          }
+        }
+      }
+    }
+
+    return { videoUrl: "", posterUrl: "" };
+  }
+
+  function extractBgImageUrl(el, base) {
+    const style = el?.getAttribute?.("style") || "";
+    const m = style.match(/url\(\s*(['"]?)(.*?)\1\s*\)/i);
+    if (!m || !m[2]) return "";
+    return absUrl(m[2].trim(), base);
+  }
+
+  function extractEdgeTitle(doc, pageUrl, hintTitle = "") {
+    if (cleanText(hintTitle)) return cleanText(hintTitle);
+    const ogTitle = cleanText(doc.querySelector('meta[property="og:title"]')?.content || "");
+    if (ogTitle) return ogTitle.replace(/\s*[-|–]\s*BrattySis(?:\.com)?\s*$/i, "").trim();
+    const h1 = doc.querySelector("h1.content-pane-title, .content-pane-title h1, h1");
+    if (h1) {
+      let lead = "";
+      for (const node of h1.childNodes) {
+        if (node.nodeType === 3) {
+          lead += node.textContent;
+        } else if (lead.trim()) {
+          break;
+        }
+      }
+      const cleaned = cleanText(lead);
+      if (cleaned) return cleaned;
+    }
+    const pane = doc.querySelector(".content-pane-title");
+    if (pane) {
+      let lead = "";
+      for (const node of pane.childNodes) {
+        if (node.nodeType === 3) {
+          lead += node.textContent;
+        } else if (lead.trim()) {
+          break;
+        }
+      }
+      const cleaned = cleanText(lead);
+      if (cleaned) return cleaned;
+    }
+    return cleanText(String(doc.title || "").replace(/\s*[-|–]\s*BrattySis(?:\.com)?\s*$/i, ""));
   }
 
   function extractFromDetailDoc(doc, htmlText, pageUrl, hint = {}) {
@@ -501,14 +796,85 @@
       return rec;
     }
 
-    // Generic video page extraction (also supports WordPress video-elements sites like mysislovesme.com)
+    // EdgeCMS / Nubiles network detail page (e.g., brattysis.com/video/watch/...)
+    const edgePerformer = doc.querySelector('a.content-pane-performer.model, a[href*="/model/profile/"]');
+    const vjsVideo = doc.querySelector("video.vjs-tech");
+    const isEdgeCms =
+      Boolean(edgePerformer) ||
+      Boolean(vjsVideo) ||
+      Boolean(doc.querySelector(".vjs-poster")) ||
+      /\/video\/watch\/\d+/i.test(pageUrl);
+
+    if (isEdgeCms) {
+      rec.video_title = extractEdgeTitle(doc, pageUrl, rec.video_title);
+
+      if (edgePerformer) {
+        if (!rec.actress_name) {
+          rec.actress_name = cleanText(edgePerformer.textContent);
+        }
+        rec._model_profile_url = absUrl(edgePerformer.getAttribute("href"), pageUrl);
+      } else if (hint.actress_href && /\/model\/profile\//i.test(hint.actress_href)) {
+        rec._model_profile_url = absUrl(hint.actress_href, pageUrl);
+      }
+
+      const tags = Array.from(doc.querySelectorAll('a[href*="/tag/"], .tags a'))
+        .map((a) => cleanText(a.textContent))
+        .filter((t) => t && t.toLowerCase() !== "tags");
+      rec.category = pickSingleCategory(tags, ld, doc);
+
+      const vjsPoster =
+        vjsVideo?.getAttribute("poster") ||
+        extractBgImageUrl(doc.querySelector(".vjs-poster"), pageUrl) ||
+        doc.querySelector('meta[property="og:image"]')?.content ||
+        doc.querySelector('meta[name="twitter:image"]')?.content ||
+        "";
+      const absPoster = absUrl(vjsPoster, pageUrl);
+      if (absPoster) {
+        rec.video_thumbnail_url = absPoster;
+      }
+
+      if (!rec.video_preview_url) {
+        const videoEl = vjsVideo || doc.querySelector("video");
+        let bestSrc = "";
+        let bestRes = -1;
+        if (videoEl) {
+          for (const srcEl of videoEl.querySelectorAll("source[src]")) {
+            const s = absUrl(srcEl.getAttribute("src"), pageUrl);
+            if (!s) continue;
+            const resNum = parseInt(srcEl.getAttribute("res") || "0", 10) || 0;
+            if (resNum >= bestRes) {
+              bestRes = resNum;
+              bestSrc = s;
+            }
+          }
+          if (!bestSrc) {
+            bestSrc = absUrl(videoEl.getAttribute("src") || videoEl.getAttribute("data-src") || "", pageUrl);
+          }
+        }
+        if (bestSrc) rec.video_preview_url = bestSrc;
+      }
+
+      // If model profile photo is already present on this page, grab it directly.
+      const inlineProfilePic = getImgSrc(
+        doc.querySelector('img.model-profile-pic, img[alt^="Profile photo of"], img[src*="/models/"]')
+      );
+      if (inlineProfilePic) {
+        rec.profile_image_url = absUrl(inlineProfilePic, pageUrl);
+      }
+
+      return rec;
+    }
+
+    // Generic video page extraction (also supports WordPress video-elements sites like mysislovesme.com, brattysisters.com)
     const detailTags = Array.from(
-      doc.querySelectorAll('.single-keywords-nav a[href*="/keyword/"], a[href*="/category/"], a[rel="tag"]')
+      doc.querySelectorAll('.single-keywords-nav a[href*="/keyword/"], .entry-footer .tags-links a[rel="tag"], a[href*="/category/"], a[rel="tag"]')
     ).map((a) => cleanText(a.textContent));
     rec.category = pickSingleCategory(detailTags, ld, doc);
 
     if (!rec.actress_name) {
-      const fPill = doc.querySelector("a.cast-pill--f, a.cast-pill, .starrings-below .actors a");
+      const fPill = doc.querySelector(
+        "a.cast-pill--f, a.cast-pill, .starrings-below .actors a, .entry-footer .cat-links a[rel='category tag']"
+      );
       if (fPill) {
         const rawName = cleanText(fPill.textContent).replace(/\s*[·•]\s*\d+\s*$/, "").trim();
         rec.actress_name = rawName;
@@ -519,17 +885,21 @@
       rec.video_title = cleanText(
         ld?.name ||
           doc.querySelector('meta[property="og:title"]')?.content ||
-          doc.querySelector("h1")?.textContent ||
+          doc.querySelector("h1.entry-title, h1")?.textContent ||
           doc.title
       );
     }
 
-    const ldThumb = Array.isArray(ld?.thumbnailUrl) ? ld.thumbnailUrl[0] : ld?.thumbnailUrl;
+    let ldThumb = Array.isArray(ld?.thumbnailUrl) ? ld.thumbnailUrl[0] : ld?.thumbnailUrl;
+    if (typeof ldThumb !== "string" || !ldThumb.trim()) {
+      ldThumb = extractLdJsonThumbnail(doc);
+    }
     if (typeof ldThumb === "string" && ldThumb.trim()) {
       rec.video_thumbnail_url = absUrl(ldThumb, pageUrl) || rec.video_thumbnail_url;
     } else if (!rec.video_thumbnail_url) {
       const thumb =
         doc.querySelector('meta[property="og:image"]')?.content ||
+        doc.querySelector('meta[name="twitter:image"]')?.content ||
         doc.querySelector("video[poster]")?.getAttribute("poster") ||
         "";
       rec.video_thumbnail_url = absUrl(thumb, pageUrl);
@@ -592,7 +962,7 @@
   async function refreshCount() {
     const res = await sendMsg({ type: "GET_SELECTED" });
     if (res?.ok && res.data) {
-      countEl.textContent = String(res.data.count ?? 0);
+      renderSavedList(res.data.rows || []);
     }
   }
 
@@ -624,9 +994,9 @@
     pickBtn.textContent = pickerOn ? "Picker: ON — Click video (Alt+P)" : "Picker: OFF (Alt+P)";
     if (!pickerOn) {
       clearHighlight();
-      setStatus("Picker OFF. (Alt+P se ON karein)");
+      setStatus("Picker OFF. Press Alt+P to enable.");
     } else {
-      setStatus("Kisi bhi video card pe tap/click karein.", "ok");
+      setStatus("Click any video card to save it.", "ok");
     }
     if (persist && chrome?.storage?.local) {
       chrome.storage.local.set({ [PICKER_KEY]: pickerOn });
@@ -642,10 +1012,12 @@
     const p1Card = target.closest("div.list-block-grid-child-container");
     if (p1Card) return p1Card;
     const wpCard = target.closest("div.post, article.post");
-    if (wpCard && wpCard.querySelector("a.thumb-link, video.thumb-video")) return wpCard;
+    if (wpCard && wpCard.querySelector("a.thumb-link, a.card__media, video.thumb-video")) return wpCard;
     const tsCard = target.closest("a.vcard, div.rg-cell");
     if (tsCard && (tsCard.matches("a.vcard") || tsCard.querySelector("a.vcard"))) return tsCard.matches("a.vcard") ? tsCard : tsCard.querySelector("a.vcard");
-    const vidLink = target.closest('a.thumb-link, a[href*="/video/"], a[href*="/verify/movies/"], a[href*="/watch"], a[href*="/clip/"]');
+    const edgeCard = target.closest("div.content-grid-item");
+    if (edgeCard && edgeCard.querySelector('a[href*="/video/watch/"]')) return edgeCard;
+    const vidLink = target.closest('a.thumb-link, a[href*="/video/watch/"], a[href*="/video/"], a[href*="/verify/movies/"], a[href*="/watch"], a[href*="/clip/"]');
     if (vidLink) return vidLink;
     const anyLinkWithMedia = target.closest("a[href]");
     if (anyLinkWithMedia && anyLinkWithMedia.querySelector("img, video")) return anyLinkWithMedia;
@@ -667,9 +1039,9 @@
       };
     }
 
-    const vidLink = el.matches?.('a.vcard, a[href*="/video/"], a.thumb-link')
+    const vidLink = el.matches?.('a.vcard, a[href*="/video/watch/"], a[href*="/video/"], a.thumb-link, a.card__media')
       ? el
-      : el.querySelector?.('a.vcard, a[href*="/video/"], a.thumb-link') ||
+      : el.querySelector?.('a[href*="/video/watch/"], a.vcard, a[href*="/video/"], a.thumb-link, a.card__media, h2.entry-title a[href]') ||
         (el.matches?.("a[href]") ? el : el.querySelector?.("a[href]"));
 
     const pageUrl = vidLink ? absUrl(vidLink.getAttribute("href")) : location.href;
@@ -677,7 +1049,11 @@
     let title =
       cleanText(el.querySelector?.(".vcard-title")?.textContent || "") ||
       vidLink?.getAttribute("title") ||
-      cleanText(el.querySelector?.(".thumb-title")?.textContent || "") ||
+      cleanText(
+        el.querySelector?.(
+          ".thumb-title, .card__title a, h2.entry-title a, .card__title, figcaption a[href*='/video/watch/'], .content-grid-title"
+        )?.textContent || ""
+      ) ||
       vidLink?.textContent?.trim() ||
       "";
     if (!title && el.querySelectorAll) {
@@ -701,10 +1077,13 @@
       videoEl?.querySelector?.("source")?.getAttribute("data-src") ||
       "";
 
-    const img = el.querySelector?.("img");
-    const thumbUrl = img?.getAttribute("src") || img?.getAttribute("data-src") || "";
+    const img =
+      el.querySelector?.('a[href*="/video/watch/"] img, figure img, img');
+    const thumbUrl = getImgSrc(img) || extractBgImageUrl(el.querySelector?.(".vjs-poster"), location.href);
 
-    const modelLink = el.querySelector?.('a[href*="/model/"], .starrings-below .actors a, a.cast-pill--f');
+    const modelLink = el.querySelector?.(
+      'a.content-pane-performer.model, a[href*="/model/profile/"], a[href*="/model/"], .starrings-below .actors a, a.cast-pill--f, a.cat-links.card__subtitle'
+    );
     const vcardModel = el.querySelector?.(".vcard-views");
     const actressName = cleanText(modelLink?.textContent || vcardModel?.textContent || "")
       .replace(/\s*[·•]\s*\d+\s*$/, "")
@@ -765,7 +1144,7 @@
     const host = normHost(rec.video_page_url);
     const slug = slugify(rec.actress_name);
 
-    // 1. WP site missing real profile photo -> check paired TeamSkeet /verify/models/{slug}/
+    // 1. WP site missing real profile photo -> check paired TeamSkeet /verify/models/{slug}/, then CDN directly
     if (WP_TO_VERIFY[host] && slug && isPlaceholderImage(rec.profile_image_url)) {
       const modelUrl = `${WP_TO_VERIFY[host]}/verify/models/${slug}/`;
       const fetched = await sendMsg({ type: "FETCH_HTML", url: modelUrl });
@@ -778,6 +1157,24 @@
           const alt = cleanText(img.getAttribute("alt") || "").toLowerCase();
           if (src.toLowerCase().includes(underSlug) || alt === cleanText(rec.actress_name).toLowerCase()) {
             rec.profile_image_url = absUrl(src, fetched.finalUrl || modelUrl);
+            break;
+          }
+        }
+      }
+      if (isPlaceholderImage(rec.profile_image_url)) {
+        const underSlug = slug.replace(/-/g, "_");
+        const base = "https://imgt.psmcdn.net/cdn-cgi/image/width=420,quality=89,format=webp";
+        const paths = [
+          `tsv4/model/profiles/${underSlug}.jpg`,
+          `tour/sfw/model/profiles/${underSlug}.jpg`,
+          `tsv4/model/profiles/${underSlug}_v2.jpg`,
+          `tsv4/model/profiles/${underSlug}_v3.jpg`,
+        ];
+        for (const path of paths) {
+          const candidate = `${base}/${path}`;
+          const check = await sendMsg({ type: "CHECK_IMAGE", url: candidate });
+          if (check?.ok) {
+            rec.profile_image_url = candidate;
             break;
           }
         }
@@ -837,41 +1234,112 @@
     return rec;
   }
 
+  function isChallengeResponse(finalUrl, htmlText) {
+    if (/\/turnstile\/challenge/i.test(String(finalUrl || ""))) return true;
+    return /<title>\s*Security Check\s*<\/title>/i.test(String(htmlText || "").slice(0, 4000));
+  }
+
+  async function fetchPageHtml(url) {
+    let sameOrigin = false;
+    try {
+      sameOrigin = new URL(url, location.href).origin === location.origin;
+    } catch {
+      sameOrigin = false;
+    }
+
+    if (sameOrigin) {
+      try {
+        const res = await fetch(url, { credentials: "include" });
+        if (res.ok) {
+          const html = await res.text();
+          const finalUrl = res.url || url;
+          if (isChallengeResponse(finalUrl, html)) {
+            return { ok: false, error: "Site returned Security Check page." };
+          }
+          return { ok: true, html, finalUrl };
+        }
+      } catch {
+        // Fall through to background fetch.
+      }
+    }
+
+    const res = await sendMsg({ type: "FETCH_HTML", url });
+    if (res?.ok && isChallengeResponse(res.finalUrl, res.html)) {
+      return { ok: false, error: "Site returned Security Check page." };
+    }
+    return res;
+  }
+
   async function saveFromHint(hint, flashEl = null) {
     const pageUrl = absUrl(hint.video_page_url);
     if (!pageUrl) {
-      setStatus("Video URL nahi mila.", "err");
+      setStatus("Video URL not found.", "err");
       return;
     }
 
     setStatus("Extracting video details...");
     let record;
+    let detailDoc = null;
+    let detailUrl = pageUrl;
+    const isCurrentPage = pageUrl.split("#")[0] === location.href.split("#")[0];
 
-    // Fetch target detail page via background worker (avoids CORS).
-    const fetched = await sendMsg({ type: "FETCH_HTML", url: pageUrl });
-    if (fetched?.ok && fetched.html) {
-      const parser = new DOMParser();
-      const doc = parser.parseFromString(fetched.html, "text/html");
-      record = extractFromDetailDoc(doc, fetched.html, fetched.finalUrl || pageUrl, hint);
-    } else if (pageUrl === location.href) {
+    if (isCurrentPage) {
+      detailDoc = document;
+      detailUrl = location.href;
       record = extractFromDetailDoc(document, document.documentElement.outerHTML, location.href, hint);
-    } else if (hint.video_preview_url) {
-      record = {
-        actress_name: cleanText(hint.actress_name),
-        category: DEFAULT_CATEGORY,
-        profile_image_url: "",
-        video_thumbnail_url: absUrl(hint.video_thumbnail_url),
-        video_title: cleanText(hint.video_title),
-        video_page_url: pageUrl,
-        video_preview_url: absUrl(hint.video_preview_url),
-        studio_name: extractStudioName(pageUrl || hint.video_preview_url),
-      };
     } else {
-      setStatus(fetched?.error || "Page fetch failed.", "err");
-      return;
+      // Use same-origin tab fetch when possible (preserves verified session), else background worker.
+      const fetched = await fetchPageHtml(pageUrl);
+      if (fetched?.ok && fetched.html) {
+        const parser = new DOMParser();
+        detailDoc = parser.parseFromString(fetched.html, "text/html");
+        detailUrl = fetched.finalUrl || pageUrl;
+        record = extractFromDetailDoc(detailDoc, fetched.html, detailUrl, hint);
+      } else if (hint.video_preview_url) {
+        record = {
+          actress_name: cleanText(hint.actress_name),
+          category: DEFAULT_CATEGORY,
+          profile_image_url: "",
+          video_thumbnail_url: absUrl(hint.video_thumbnail_url),
+          video_title: cleanText(hint.video_title),
+          video_page_url: pageUrl,
+          video_preview_url: absUrl(hint.video_preview_url),
+          studio_name: extractStudioName(pageUrl || hint.video_preview_url),
+        };
+      } else {
+        setStatus(fetched?.error || "Page fetch failed.", "err");
+        return;
+      }
     }
 
     if (!record) return;
+    let modelPhotoMissingReason = "";
+    if (record._model_profile_url && isPlaceholderImage(record.profile_image_url)) {
+      const mUrl = record._model_profile_url;
+      delete record._model_profile_url;
+      const mFetched = await fetchPageHtml(mUrl);
+      if (mFetched?.ok && mFetched.html) {
+        const mDoc = new DOMParser().parseFromString(mFetched.html, "text/html");
+        const picEl = mDoc.querySelector(
+          'img.model-profile-pic, img[alt^="Profile photo of"], img[src*="/models/"]'
+        );
+        const picSrc = getImgSrc(picEl);
+        if (picSrc) {
+          record.profile_image_url = absUrl(picSrc, mFetched.finalUrl || mUrl);
+        } else {
+          modelPhotoMissingReason = "model photo element not found";
+        }
+      } else {
+        modelPhotoMissingReason = mFetched?.error || "model page fetch failed";
+      }
+    } else {
+      delete record._model_profile_url;
+    }
+    if (detailDoc && (!record.video_preview_url || !record.video_thumbnail_url)) {
+      const nv5 = await extractNv5Media(detailDoc, detailUrl);
+      if (!record.video_preview_url && nv5.videoUrl) record.video_preview_url = nv5.videoUrl;
+      if (!record.video_thumbnail_url && nv5.posterUrl) record.video_thumbnail_url = nv5.posterUrl;
+    }
     record = await enrichFromSisterSites(record);
 
     const res = await sendMsg({ type: "SAVE_SELECTED", record });
@@ -881,11 +1349,13 @@
     }
 
     const data = res.data || {};
-    countEl.textContent = String(data.count ?? 0);
+    await refreshCount();
     const title = data.video?.video_title || "Video";
     const cat = data.video?.category || DEFAULT_CATEGORY;
     if (data.status === "duplicate") {
       setStatus(`Already saved: ${title}`, "warn");
+    } else if (modelPhotoMissingReason) {
+      setStatus(`Saved (no model photo: ${modelPhotoMissingReason}): ${title}`, "warn");
     } else {
       setStatus(`Saved: ${title} (${cat})`, "ok");
     }
@@ -957,10 +1427,40 @@
     bodyEl.classList.toggle("collapsed", minimized);
     minBtn.textContent = minimized ? "+" : "–";
   });
+  function setHidden(next, persist = true) {
+    hidden = Boolean(next);
+    host.style.display = hidden ? "none" : "block";
+    if (hidden) {
+      setPicker(false, persist);
+    } else {
+      refreshCount();
+    }
+    if (persist && chrome?.storage?.local) {
+      chrome.storage.local.set({ [HIDDEN_KEY]: hidden });
+    }
+  }
+
   closeBtn.addEventListener("click", () => {
-    setPicker(false);
-    hidden = true;
-    host.style.display = "none";
+    setHidden(true);
+  });
+  listToggle.addEventListener("click", () => {
+    listOpen = !listOpen;
+    savedListEl.classList.toggle("collapsed", !listOpen);
+    listArrow.textContent = listOpen ? "▾" : "▸";
+    if (listOpen) refreshCount();
+  });
+  undoBtn.addEventListener("click", async () => {
+    const res = await sendMsg({ type: "REMOVE_LAST" });
+    if (res?.ok && res.data) {
+      renderSavedList(res.data.rows || []);
+      if (res.data.removed) {
+        setStatus(`Removed: ${res.data.removed.video_title || "Last row"}`, "warn");
+      } else {
+        setStatus("No saved rows to remove.", "warn");
+      }
+    } else {
+      setStatus(res?.error || "Undo failed.", "err");
+    }
   });
   pageBtn.addEventListener("click", () => {
     saveFromHint({ video_page_url: location.href });
@@ -985,7 +1485,7 @@
   clearBtn.addEventListener("click", async () => {
     const res = await sendMsg({ type: "CLEAR_SELECTED" });
     if (res?.ok) {
-      countEl.textContent = "0";
+      renderSavedList([]);
       setStatus("Saved list cleared.", "warn");
     } else {
       setStatus(res?.error || "Clear failed.", "err");
@@ -1003,36 +1503,42 @@
     setPicker(!pickerOn);
   });
 
-  // Keep counter and picker state synced across pages/tabs
+  // Keep counter, visibility, and picker state synced across pages/tabs
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== "local") return;
     if (changes[STORAGE_KEY]) {
       const next = Array.isArray(changes[STORAGE_KEY].newValue)
         ? changes[STORAGE_KEY].newValue
         : [];
-      countEl.textContent = String(next.length);
+      renderSavedList(next);
+    }
+    if (changes[HIDDEN_KEY]) {
+      const nextHidden = Boolean(changes[HIDDEN_KEY].newValue);
+      if (nextHidden !== hidden) setHidden(nextHidden, false);
     }
     if (changes[PICKER_KEY]) {
       const nextOn = Boolean(changes[PICKER_KEY].newValue);
-      if (nextOn !== pickerOn) setPicker(nextOn, false);
+      if (nextOn !== pickerOn && !hidden) setPicker(nextOn, false);
+      else if (!nextOn && pickerOn) setPicker(false, false);
     }
   });
 
   chrome.runtime.onMessage.addListener((msg) => {
     if (msg?.type === "TOGGLE_WIDGET") {
-      hidden = !hidden;
-      host.style.display = hidden ? "none" : "block";
-      if (!hidden) refreshCount();
-      else setPicker(false);
+      setHidden(!hidden);
     }
   });
 
   refreshCount();
   if (chrome?.storage?.local) {
-    chrome.storage.local.get({ [PICKER_KEY]: false }, (res) => {
-      if (res && res[PICKER_KEY]) {
+    chrome.storage.local.get({ [PICKER_KEY]: false, [HIDDEN_KEY]: false }, (res) => {
+      const startHidden = Boolean(res && res[HIDDEN_KEY]);
+      setHidden(startHidden, false);
+      if (!startHidden && res && res[PICKER_KEY]) {
         setPicker(true, false);
       }
     });
+  } else {
+    setHidden(false, false);
   }
 })();

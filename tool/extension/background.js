@@ -112,6 +112,7 @@ chrome.action.onClicked.addListener(async (tab) => {
     // Tab was open before extension reload or didn't have content script yet — inject it now.
     if (tab.url && /^https?:\/\//i.test(tab.url)) {
       try {
+        await chrome.storage.local.set({ vlp_widget_hidden: false });
         await chrome.scripting.executeScript({
           target: { tabId: tab.id },
           files: ["content.js"],
@@ -128,7 +129,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 
   if (msg.type === "GET_SELECTED") {
     readRows()
-      .then((rows) => sendResponse({ ok: true, data: { count: rows.length } }))
+      .then((rows) => sendResponse({ ok: true, data: { count: rows.length, rows } }))
       .catch((err) => sendResponse({ ok: false, error: err?.message || "Storage read failed." }));
     return true;
   }
@@ -146,6 +147,21 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         sendResponse({ ok: true, html, finalUrl: res.url || targetUrl });
       })
       .catch((err) => sendResponse({ ok: false, error: err?.message || "Fetch failed." }));
+    return true;
+  }
+
+  if (msg.type === "CHECK_IMAGE") {
+    const targetUrl = String(msg.url || "").trim();
+    if (!/^https?:\/\//i.test(targetUrl)) {
+      sendResponse({ ok: false });
+      return false;
+    }
+    fetch(targetUrl, { method: "HEAD" })
+      .then((res) => {
+        const ctype = (res.headers.get("content-type") || "").toLowerCase();
+        sendResponse({ ok: Boolean(res.ok && ctype.startsWith("image/")) });
+      })
+      .catch(() => sendResponse({ ok: false }));
     return true;
   }
 
@@ -177,9 +193,41 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     return true;
   }
 
+  if (msg.type === "REMOVE_LAST") {
+    readRows()
+      .then(async (rows) => {
+        if (rows.length === 0) {
+          sendResponse({ ok: true, data: { count: 0, rows: [], removed: null } });
+          return;
+        }
+        const removed = rows.pop();
+        await writeRows(rows);
+        sendResponse({ ok: true, data: { count: rows.length, rows, removed } });
+      })
+      .catch((err) => sendResponse({ ok: false, error: err?.message || "Undo failed." }));
+    return true;
+  }
+
+  if (msg.type === "REMOVE_BY_KEY") {
+    const targetKey = String(msg.key || "").trim().toLowerCase();
+    readRows()
+      .then(async (rows) => {
+        const idx = rows.findIndex((r) => rowKey(r) === targetKey);
+        if (idx === -1) {
+          sendResponse({ ok: true, data: { count: rows.length, rows, removed: null } });
+          return;
+        }
+        const [removed] = rows.splice(idx, 1);
+        await writeRows(rows);
+        sendResponse({ ok: true, data: { count: rows.length, rows, removed } });
+      })
+      .catch((err) => sendResponse({ ok: false, error: err?.message || "Delete failed." }));
+    return true;
+  }
+
   if (msg.type === "CLEAR_SELECTED") {
     writeRows([])
-      .then(() => sendResponse({ ok: true, data: { count: 0 } }))
+      .then(() => sendResponse({ ok: true, data: { count: 0, rows: [] } }))
       .catch((err) => sendResponse({ ok: false, error: err?.message || "Clear failed." }));
     return true;
   }

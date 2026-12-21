@@ -90,12 +90,35 @@ def _title_tokens(text: str) -> set[str]:
     return {w for w in re.sub(r"[^a-z0-9\s]+", " ", _clean_text(text).lower()).split() if len(w) >= 3}
 
 
+_PSMCDN_PROFILE_BASE = "https://imgt.psmcdn.net/cdn-cgi/image/width=420,quality=89,format=webp"
+_PSMCDN_PROFILE_PATHS = (
+    "tsv4/model/profiles/{slug}.jpg",
+    "tour/sfw/model/profiles/{slug}.jpg",
+    "tsv4/model/profiles/{slug}_v2.jpg",
+    "tsv4/model/profiles/{slug}_v3.jpg",
+)
+
+
+def _find_psmcdn_profile_image(slug: str, client) -> str:
+    under_slug = slug.replace("-", "_")
+    for path_tpl in _PSMCDN_PROFILE_PATHS:
+        url = f"{_PSMCDN_PROFILE_BASE}/{path_tpl.format(slug=under_slug)}"
+        try:
+            r = client.head(url, headers=HEADERS, timeout=6, allow_redirects=True)
+            ctype = (r.headers.get("content-type") or "").lower()
+            if r.ok and ctype.startswith("image/"):
+                return url
+        except Exception:
+            continue
+    return ""
+
+
 def _enrich_from_sister_sites(rec: dict, session: requests.Session | None = None) -> dict:
     client = session or requests
     host = _normalize_host(urlparse(rec.get("video_page_url", "")).netloc)
     slug = _slugify(rec.get("actress_name", ""))
 
-    # 1. WP site missing real profile photo -> check paired TeamSkeet /verify/models/{slug}/
+    # 1. WP site missing real profile photo -> check paired TeamSkeet /verify/models/{slug}/, then CDN directly
     if host in _WP_TO_VERIFY and slug and _is_placeholder_image(rec.get("profile_image_url")):
         model_url = f"{_WP_TO_VERIFY[host]}/verify/models/{slug}/"
         try:
@@ -113,6 +136,10 @@ def _enrich_from_sister_sites(rec: dict, session: requests.Session | None = None
                         break
         except Exception:
             pass
+        if _is_placeholder_image(rec.get("profile_image_url")):
+            cdn_profile = _find_psmcdn_profile_image(slug, client)
+            if cdn_profile:
+                rec["profile_image_url"] = cdn_profile
 
     # 2. TeamSkeet /verify/movies/ missing real preview mp4 -> check paired WP /tag/{slug}/
     if host in _VERIFY_TO_WP and slug and not rec.get("video_preview_url"):
@@ -516,7 +543,23 @@ def _merge_unique(target: list[dict], seen: set[str], new_items: list[dict]) -> 
         target.append(item)
 
 
-def _parse_ld_json_video(soup: BeautifulSoup) -> dict:
+def _img_src(img) -> str:
+    if not img:
+        return ""
+    for attr in ("data-src", "data-lazy-src", "data-original", "src"):
+        val = (img.get(attr) or "").strip()
+        if val and not val.lower().startswith("data:"):
+            return val
+    for attr in ("data-srcset", "srcset"):
+        raw = (img.get(attr) or "").strip()
+        if raw:
+            first = raw.split(",")[0].strip().split()[0]
+            if first and not first.lower().startswith("data:"):
+                return first
+    return ""
+
+
+def _iter_ld_json_objects(soup: BeautifulSoup):
     for script in soup.find_all("script", type="application/ld+json"):
         raw = script.string or ""
         if not raw.strip():
@@ -525,11 +568,74 @@ def _parse_ld_json_video(soup: BeautifulSoup) -> dict:
             data = json.loads(raw)
         except (ValueError, TypeError):
             continue
-        candidates = data if isinstance(data, list) else [data]
-        for obj in candidates:
-            if isinstance(obj, dict) and obj.get("@type") == "VideoObject":
-                return obj
+        stack = data if isinstance(data, list) else [data]
+        while stack:
+            obj = stack.pop(0)
+            if not isinstance(obj, dict):
+                continue
+            graph = obj.get("@graph")
+            if isinstance(graph, list):
+                stack.extend(graph)
+            yield obj
+
+
+def _parse_ld_json_video(soup: BeautifulSoup) -> dict:
+    for obj in _iter_ld_json_objects(soup):
+        obj_type = obj.get("@type")
+        if obj_type == "VideoObject" or (isinstance(obj_type, list) and "VideoObject" in obj_type):
+            return obj
     return {}
+
+
+def _extract_ld_json_thumbnail(soup: BeautifulSoup) -> str:
+    for obj in _iter_ld_json_objects(soup):
+        thumb = obj.get("thumbnailUrl")
+        if isinstance(thumb, list) and thumb:
+            thumb = thumb[0]
+        if isinstance(thumb, str) and thumb.strip() and not thumb.strip().lower().startswith("data:"):
+            return thumb.strip()
+    return ""
+
+
+def _extract_nv5_media(soup: BeautifulSoup, page_url: str, session: requests.Session | None = None) -> tuple[str, str]:
+    shell = soup.select_one(".nv5-shell[data-nv5]")
+    if not shell:
+        return "", ""
+    try:
+        cfg = json.loads(shell["data-nv5"])
+    except (ValueError, TypeError, KeyError):
+        return "", ""
+    client = session or requests
+    post_id = str(cfg.get("post") or "").strip()
+
+    endpoint = str(cfg.get("endpoint") or "").strip()
+    if endpoint:
+        try:
+            r = client.get(urljoin(page_url, endpoint), headers=HEADERS, timeout=12)
+            if r.ok:
+                data = r.json()
+                video_url = str(data.get("video_url") or "").strip()
+                poster_url = str(data.get("poster") or "").strip()
+                if video_url or poster_url:
+                    return video_url, poster_url
+        except Exception:
+            pass
+
+    manifest = str(cfg.get("manifest") or "").strip()
+    if manifest and post_id:
+        try:
+            r = client.get(urljoin(page_url, manifest), headers=HEADERS, timeout=12)
+            if r.ok:
+                data = r.json()
+                rec = (data.get("records") or {}).get(post_id) or {}
+                video_url = str(rec.get("video_url") or "").strip()
+                poster_url = str(rec.get("poster") or "").strip()
+                if video_url or poster_url:
+                    return video_url, poster_url
+        except Exception:
+            pass
+
+    return "", ""
 
 
 def _extract_project1_cards(base_url: str, soup: BeautifulSoup, url_filter: str = "") -> list[dict]:
@@ -562,7 +668,7 @@ def _extract_project1_cards(base_url: str, soup: BeautifulSoup, url_filter: str 
         preview_url = mb.get("data-mediabook-src", "").strip() if mb else ""
 
         img = card.find("img")
-        thumb_url = img.get("src", "").strip() if img else ""
+        thumb_url = _img_src(img)
 
         model_links = card.find_all("a", href=lambda h: h and "/model/" in h)
         actress_name = ""
@@ -649,13 +755,13 @@ def _enrich_project1_detail(entry: dict, html_text: str, page_url: str) -> dict:
 
 
 def _extract_wp_video_cards(base_url: str, soup: BeautifulSoup, url_filter: str = "") -> list[dict]:
-    """Parse WordPress video-elements listing cards (e.g., mysislovesme.com)."""
+    """Parse WordPress video-elements listing cards (e.g., mysislovesme.com, brattysisters.com)."""
     filters = [f.strip().lower() for f in url_filter.split(",") if f.strip()]
     results: list[dict] = []
     seen: set[str] = set()
 
     for card in soup.select("div.post, article.post"):
-        link = card.select_one("a.thumb-link[href]")
+        link = card.select_one("a.thumb-link[href], a.card__media[href], h2.entry-title a[href]")
         if not link:
             continue
         page_url = urljoin(base_url, link["href"])
@@ -665,7 +771,7 @@ def _extract_wp_video_cards(base_url: str, soup: BeautifulSoup, url_filter: str 
             continue
         seen.add(page_url)
 
-        title_el = card.select_one(".thumb-title")
+        title_el = card.select_one(".thumb-title, .card__title a, h2.entry-title a, .card__title")
         title = _clean_text(link.get("title") or (title_el.get_text(" ", strip=True) if title_el else ""))
 
         video_el = card.select_one("video.thumb-video, video")
@@ -677,11 +783,11 @@ def _extract_wp_video_cards(base_url: str, soup: BeautifulSoup, url_filter: str 
                 raw_v = (src_el.get("src") or src_el.get("data-src") or "") if src_el else ""
             preview_url = urljoin(base_url, raw_v) if raw_v else ""
 
-        img = card.select_one("img.thumb-img, img")
-        raw_img = (img.get("src") or img.get("data-src") or "") if img else ""
+        img = card.select_one("img.thumb-img, img.wp-post-image, img")
+        raw_img = _img_src(img)
         thumb_url = urljoin(base_url, raw_img) if raw_img else ""
 
-        actor_a = card.select_one(".starrings-below .actors a, a.cast-pill--f")
+        actor_a = card.select_one(".starrings-below .actors a, a.cast-pill--f, a.cat-links.card__subtitle")
         actress_name = ""
         if actor_a:
             actress_name = re.sub(r"\s*[·•]\s*\d+\s*$", "", _clean_text(actor_a.get_text(" ", strip=True)))
@@ -702,44 +808,56 @@ def _extract_wp_video_cards(base_url: str, soup: BeautifulSoup, url_filter: str 
     return results
 
 
-def _enrich_wp_detail(entry: dict, html_text: str, page_url: str) -> dict:
+def _enrich_wp_detail(entry: dict, html_text: str, page_url: str, session: requests.Session | None = None) -> dict:
     soup = BeautifulSoup(html_text, "lxml")
     rec = dict(entry["record"])
     ld = _parse_ld_json_video(soup)
 
     if not rec["video_title"]:
+        h1 = soup.select_one("h1.entry-title, h1")
         rec["video_title"] = _clean_text(
             str(ld.get("name") or "")
             or (soup.find("meta", property="og:title") or {}).get("content", "")
+            or (h1.get_text(" ", strip=True) if h1 else "")
             or (soup.title.string if soup.title and soup.title.string else "")
         )
 
     if not rec["actress_name"]:
-        actor_a = soup.select_one("a.cast-pill--f, a.cast-pill, .starrings-below .actors a")
+        actor_a = soup.select_one(
+            "a.cast-pill--f, a.cast-pill, .starrings-below .actors a, .entry-footer .cat-links a[rel='category tag']"
+        )
         if actor_a:
             rec["actress_name"] = re.sub(r"\s*[·•]\s*\d+\s*$", "", _clean_text(actor_a.get_text(" ", strip=True)))
 
     tags = [
         _clean_text(a.get_text(" ", strip=True))
-        for a in soup.select('.single-keywords-nav a[href*="/keyword/"], a[href*="/category/"], a[rel="tag"]')
+        for a in soup.select(
+            '.single-keywords-nav a[href*="/keyword/"], .entry-footer .tags-links a[rel="tag"], a[href*="/category/"], a[rel="tag"]'
+        )
     ]
     rec["category"] = _pick_single_category(tags, ld=ld, soup=soup)
 
     thumb = ld.get("thumbnailUrl")
     if isinstance(thumb, list) and thumb:
         thumb = thumb[0]
+    if not (isinstance(thumb, str) and thumb.strip()):
+        thumb = _extract_ld_json_thumbnail(soup)
     if isinstance(thumb, str) and thumb.strip():
         rec["video_thumbnail_url"] = urljoin(page_url, thumb.strip())
     elif not rec["video_thumbnail_url"]:
-        og_img = soup.find("meta", property="og:image")
+        og_img = soup.find("meta", property="og:image") or soup.find("meta", attrs={"name": "twitter:image"})
         if og_img and og_img.get("content"):
             rec["video_thumbnail_url"] = urljoin(page_url, og_img["content"].strip())
+        else:
+            vid_poster = soup.select_one("video[poster]")
+            if vid_poster and vid_poster.get("poster") and not vid_poster["poster"].strip().lower().startswith("data:"):
+                rec["video_thumbnail_url"] = urljoin(page_url, vid_poster["poster"].strip())
 
     if not rec["video_preview_url"]:
         content_url = ld.get("contentUrl")
         if isinstance(content_url, str) and content_url.strip():
             rec["video_preview_url"] = urljoin(page_url, content_url.strip())
-        elif not rec["video_preview_url"]:
+        else:
             video_el = soup.select_one("video:not(.thumb-video)") or soup.select_one("video")
             if video_el:
                 raw_v = video_el.get("src") or video_el.get("data-src") or ""
@@ -748,6 +866,13 @@ def _enrich_wp_detail(entry: dict, html_text: str, page_url: str) -> dict:
                     raw_v = (src_el.get("src") or src_el.get("data-src") or "") if src_el else ""
                 if raw_v:
                     rec["video_preview_url"] = urljoin(page_url, raw_v)
+
+    if not rec["video_preview_url"] or not rec["video_thumbnail_url"]:
+        nv5_video, nv5_poster = _extract_nv5_media(soup, page_url, session=session)
+        if not rec["video_preview_url"] and nv5_video:
+            rec["video_preview_url"] = nv5_video
+        if not rec["video_thumbnail_url"] and nv5_poster:
+            rec["video_thumbnail_url"] = nv5_poster
 
     rec["studio_name"] = rec.get("studio_name") or extract_studio_name(page_url or rec["video_preview_url"])
     return rec
@@ -777,7 +902,7 @@ def _extract_teamskeet_verify_cards(base_url: str, soup: BeautifulSoup, url_filt
         category = _normalize_category(series_el.get_text(" ", strip=True) if series_el else "")
 
         img = card.select_one(".vcard-thumb img, img")
-        raw_img = (img.get("src") or img.get("data-src") or "") if img else ""
+        raw_img = _img_src(img)
         thumb_url = urljoin(base_url, raw_img) if raw_img else ""
 
         results.append(
@@ -837,6 +962,160 @@ def _enrich_teamskeet_verify_detail(entry: dict, html_text: str, page_url: str) 
     return rec
 
 
+def _extract_bg_image_url(el, base_url: str) -> str:
+    if not el:
+        return ""
+    style = el.get("style") or ""
+    m = re.search(r"""url\(\s*(['"]?)(.*?)\1\s*\)""", style, re.I)
+    if not m or not m.group(2).strip():
+        return ""
+    raw = html.unescape(m.group(2).strip())
+    return "" if raw.lower().startswith("data:") else urljoin(base_url, raw)
+
+
+def _extract_edge_title(soup: BeautifulSoup, hint_title: str = "") -> str:
+    if _clean_text(hint_title):
+        return _clean_text(hint_title)
+    og = soup.find("meta", property="og:title")
+    if og and og.get("content"):
+        return re.sub(r"\s*[-|–]\s*BrattySis(?:\.com)?\s*$", "", _clean_text(og["content"]), flags=re.I)
+    for sel in ("h1.content-pane-title", ".content-pane-title h1", "h1", ".content-pane-title"):
+        el = soup.select_one(sel)
+        if not el:
+            continue
+        lead = ""
+        for node in el.children:
+            if isinstance(node, str):
+                lead += node
+            elif lead.strip():
+                break
+        cleaned = _clean_text(lead)
+        if cleaned:
+            return cleaned
+    page_title = _clean_text(soup.title.string if soup.title and soup.title.string else "")
+    return re.sub(r"\s*[-|–]\s*BrattySis(?:\.com)?\s*$", "", page_title, flags=re.I)
+
+
+def _extract_edgecms_cards(base_url: str, soup: BeautifulSoup, url_filter: str = "") -> list[dict]:
+    """Parse EdgeCMS / Nubiles listing cards (e.g., brattysis.com/video/recent)."""
+    filters = [f.strip().lower() for f in url_filter.split(",") if f.strip()]
+    results: list[dict] = []
+    seen: set[str] = set()
+
+    for card in soup.select("div.content-grid-item"):
+        link = card.select_one('a[href*="/video/watch/"]')
+        if not link:
+            continue
+        page_url = urljoin(base_url, link["href"])
+        if page_url in seen:
+            continue
+        if filters and not any(f in page_url.lower() for f in filters):
+            continue
+        seen.add(page_url)
+
+        title_el = card.select_one("figcaption a[href*='/video/watch/'], .content-grid-title")
+        title = _clean_text(link.get("title") or (title_el.get_text(" ", strip=True) if title_el else ""))
+
+        img = card.select_one('a[href*="/video/watch/"] img, figure img, img')
+        raw_img = _img_src(img)
+        thumb_url = urljoin(base_url, raw_img) if raw_img else _extract_bg_image_url(card.select_one(".vjs-poster"), base_url)
+
+        actor_a = card.select_one('a.content-pane-performer.model, a[href*="/model/profile/"]')
+        actress_name = _clean_text(actor_a.get_text(" ", strip=True)) if actor_a else ""
+        actress_href = actor_a.get("href", "") if actor_a else ""
+
+        results.append(
+            {
+                "record": _make_record(
+                    actress_name=actress_name,
+                    video_thumbnail_url=thumb_url,
+                    video_title=title,
+                    video_page_url=page_url,
+                    video_preview_url="",
+                ),
+                "actress_href": actress_href,
+            }
+        )
+
+    return results
+
+
+def _enrich_edgecms_detail(entry: dict, html_text: str, page_url: str, session: requests.Session | None = None) -> dict:
+    soup = BeautifulSoup(html_text, "lxml")
+    rec = dict(entry["record"])
+    ld = _parse_ld_json_video(soup)
+
+    rec["video_title"] = _extract_edge_title(soup, rec.get("video_title", ""))
+
+    performer = soup.select_one('a.content-pane-performer.model, a[href*="/model/profile/"]')
+    model_url = ""
+    if performer:
+        if not rec["actress_name"]:
+            rec["actress_name"] = _clean_text(performer.get_text(" ", strip=True))
+        if performer.get("href"):
+            model_url = urljoin(page_url, performer["href"])
+    elif entry.get("actress_href") and "/model/profile/" in entry["actress_href"]:
+        model_url = urljoin(page_url, entry["actress_href"])
+
+    tags = [
+        _clean_text(a.get_text(" ", strip=True))
+        for a in soup.select('a[href*="/tag/"], .tags a')
+        if _clean_text(a.get_text(" ", strip=True)).lower() != "tags"
+    ]
+    rec["category"] = _pick_single_category(tags, ld=ld, soup=soup)
+
+    vjs_video = soup.select_one("video.vjs-tech")
+    poster = (vjs_video.get("poster") or "").strip() if vjs_video else ""
+    if not poster:
+        poster = _extract_bg_image_url(soup.select_one(".vjs-poster"), page_url)
+    if not poster:
+        og_img = soup.find("meta", property="og:image") or soup.find("meta", attrs={"name": "twitter:image"})
+        poster = (og_img.get("content") or "").strip() if og_img else ""
+    if poster and not poster.lower().startswith("data:"):
+        rec["video_thumbnail_url"] = urljoin(page_url, poster)
+
+    if not rec["video_preview_url"]:
+        video_el = vjs_video or soup.select_one("video")
+        best_src = ""
+        best_res = -1
+        if video_el:
+            for src_el in video_el.select("source[src]"):
+                s = (src_el.get("src") or "").strip()
+                if not s:
+                    continue
+                try:
+                    res_num = int(src_el.get("res") or 0)
+                except ValueError:
+                    res_num = 0
+                if res_num >= best_res:
+                    best_res = res_num
+                    best_src = urljoin(page_url, s)
+            if not best_src:
+                raw_v = (video_el.get("src") or video_el.get("data-src") or "").strip()
+                if raw_v:
+                    best_src = urljoin(page_url, raw_v)
+        if best_src:
+            rec["video_preview_url"] = best_src
+
+    inline_pic = _img_src(soup.select_one('img.model-profile-pic, img[alt^="Profile photo of"], img[src*="/models/"]'))
+    if inline_pic:
+        rec["profile_image_url"] = urljoin(page_url, inline_pic)
+    elif model_url and _is_placeholder_image(rec.get("profile_image_url")):
+        client = session or requests
+        try:
+            mr = client.get(model_url, headers=HEADERS, timeout=12)
+            if mr.ok:
+                msoup = BeautifulSoup(mr.text, "lxml")
+                pic_src = _img_src(msoup.select_one('img.model-profile-pic, img[alt^="Profile photo of"], img[src*="/models/"]'))
+                if pic_src:
+                    rec["profile_image_url"] = urljoin(mr.url, pic_src)
+        except Exception:
+            pass
+
+    rec["studio_name"] = rec.get("studio_name") or extract_studio_name(page_url)
+    return rec
+
+
 def extract_from_html(url: str, html_text: str | None = None, session: requests.Session | None = None) -> list[dict]:
     if html_text is None:
         client = session or requests
@@ -861,6 +1140,11 @@ def extract_from_html(url: str, html_text: str | None = None, session: requests.
     if ts_cards:
         return [entry["record"] for entry in ts_cards]
 
+    # Site-specific fast path for EdgeCMS / Nubiles listing pages (e.g., brattysis.com/video/recent)
+    edge_cards = _extract_edgecms_cards(url, soup)
+    if edge_cards:
+        return [entry["record"] for entry in edge_cards]
+
     # Single Project1 video detail page
     if soup.select_one('[data-detail-title="true"]') or soup.select_one("div.tag-section a.tag-link"):
         rec = _enrich_project1_detail(
@@ -872,8 +1156,8 @@ def extract_from_html(url: str, html_text: str | None = None, session: requests.
             return [rec]
 
     # Single WordPress video-elements detail page
-    if soup.select_one("a.cast-pill--f") or soup.select_one(".single-keywords-nav"):
-        rec = _enrich_wp_detail({"record": _make_record(video_page_url=url)}, html_text, url)
+    if soup.select_one("a.cast-pill--f") or soup.select_one(".single-keywords-nav") or soup.select_one(".nv5-shell[data-nv5]"):
+        rec = _enrich_wp_detail({"record": _make_record(video_page_url=url)}, html_text, url, session=session)
         if rec["video_preview_url"] or rec["video_title"]:
             return [rec]
 
@@ -881,6 +1165,12 @@ def extract_from_html(url: str, html_text: str | None = None, session: requests.
     if soup.select_one("a.cast-card") or "/verify/movies/" in url.lower():
         rec = _enrich_teamskeet_verify_detail({"record": _make_record(video_page_url=url)}, html_text, url)
         if rec["video_title"] or rec["actress_name"]:
+            return [rec]
+
+    # Single EdgeCMS / Nubiles detail page (e.g., brattysis.com/video/watch/...)
+    if soup.select_one("video.vjs-tech") or soup.select_one('a.content-pane-performer.model') or "/video/watch/" in url.lower():
+        rec = _enrich_edgecms_detail({"record": _make_record(video_page_url=url)}, html_text, url, session=session)
+        if rec["video_title"] or rec["video_preview_url"]:
             return [rec]
 
     page_title = _clean_text(soup.title.string if soup.title and soup.title.string else "")
@@ -985,7 +1275,7 @@ def extract_by_crawling(url: str, max_pages: int = 20, url_filter: str = "") -> 
                 page_resp = session.get(detail_url, headers=HEADERS, timeout=15)
                 page_resp.raise_for_status()
                 pages_scanned += 1
-                items.append(_enrich_from_sister_sites(_enrich_wp_detail(entry, page_resp.text, page_resp.url), session))
+                items.append(_enrich_from_sister_sites(_enrich_wp_detail(entry, page_resp.text, page_resp.url, session=session), session))
             except Exception:
                 items.append(finalize_record(entry["record"]))
         return items, {"pages_scanned": pages_scanned, "candidate_links": len(wp_cards)}
@@ -1005,6 +1295,22 @@ def extract_by_crawling(url: str, max_pages: int = 20, url_filter: str = "") -> 
             except Exception:
                 items.append(finalize_record(entry["record"]))
         return items, {"pages_scanned": pages_scanned, "candidate_links": len(ts_cards)}
+
+    # EdgeCMS / Nubiles crawl (e.g., brattysis.com/video/recent)
+    edge_cards = _extract_edgecms_cards(resp.url, soup, url_filter=url_filter)
+    if edge_cards:
+        items = []
+        pages_scanned = 1
+        for entry in edge_cards[:max_pages]:
+            detail_url = entry["record"]["video_page_url"]
+            try:
+                page_resp = session.get(detail_url, headers=HEADERS, timeout=15)
+                page_resp.raise_for_status()
+                pages_scanned += 1
+                items.append(finalize_record(_enrich_edgecms_detail(entry, page_resp.text, page_resp.url, session=session)))
+            except Exception:
+                items.append(finalize_record(entry["record"]))
+        return items, {"pages_scanned": pages_scanned, "candidate_links": len(edge_cards)}
 
     items = []
     seen: set[str] = set()
@@ -1181,11 +1487,14 @@ def extract_single_video(url: str, hint: dict | None = None) -> dict:
         }
         return _enrich_project1_detail(entry, resp.text, resp.url)
 
-    if soup.select_one("a.cast-pill--f") or soup.select_one(".single-keywords-nav"):
+    if soup.select_one("a.cast-pill--f") or soup.select_one(".single-keywords-nav") or soup.select_one(".nv5-shell[data-nv5]"):
         return _enrich_from_sister_sites(_enrich_wp_detail({"record": base_record}, resp.text, resp.url))
 
     if soup.select_one("a.cast-card") or "/verify/movies/" in resp.url.lower():
         return _enrich_from_sister_sites(_enrich_teamskeet_verify_detail({"record": base_record}, resp.text, resp.url))
+
+    if soup.select_one("video.vjs-tech") or soup.select_one("a.content-pane-performer.model") or "/video/watch/" in resp.url.lower():
+        return finalize_record(_enrich_edgecms_detail({"record": base_record}, resp.text, resp.url))
 
     found = extract_from_html(resp.url, resp.text)
     if found:
