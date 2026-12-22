@@ -11,6 +11,7 @@ const CSV_FIELDS = [
   "video_title",
   "video_page_url",
   "video_preview_url",
+  "more_images",
 ];
 
 const SECOND_LEVEL_TLDS = new Set(["co", "com", "net", "org", "gov", "edu", "ac"]);
@@ -53,6 +54,18 @@ function titleFromUrl(url) {
   }
 }
 
+function buildPornpicsFallbackUrl(actressName, studioName) {
+  const actress = cleanText(actressName);
+  if (actress && actress.toLowerCase() !== "unknown") {
+    return `https://www.pornpics.de/?q=${encodeURIComponent(actress).replace(/%20/g, "+")}`;
+  }
+  const studio = cleanText(studioName);
+  if (studio) {
+    return `https://www.pornpics.de/?q=${encodeURIComponent(studio).replace(/%20/g, "+")}`;
+  }
+  return "https://www.pornpics.de/";
+}
+
 function normalizeRow(item = {}) {
   const row = {};
   for (const field of CSV_FIELDS) {
@@ -70,6 +83,7 @@ function normalizeRow(item = {}) {
   if (!row.video_thumbnail_url && row.profile_image_url) {
     row.video_thumbnail_url = row.profile_image_url;
   }
+  row.more_images = row.more_images || buildPornpicsFallbackUrl(row.actress_name, row.studio_name);
   return row;
 }
 
@@ -162,6 +176,20 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         sendResponse({ ok: Boolean(res.ok && ctype.startsWith("image/")) });
       })
       .catch(() => sendResponse({ ok: false }));
+    return true;
+  }
+
+  if (msg.type === "CHECK_URL") {
+    const targetUrl = String(msg.url || "").trim();
+    if (!/^https?:\/\//i.test(targetUrl)) {
+      sendResponse({ ok: false, status: 0, finalUrl: "" });
+      return false;
+    }
+    fetch(targetUrl, { method: "HEAD", redirect: "follow" })
+      .then((res) => {
+        sendResponse({ ok: res.ok, status: res.status, finalUrl: res.url || targetUrl });
+      })
+      .catch(() => sendResponse({ ok: false, status: 0, finalUrl: "" }));
     return true;
   }
 

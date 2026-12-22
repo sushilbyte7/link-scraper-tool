@@ -20,6 +20,7 @@
     "video_title",
     "video_page_url",
     "video_preview_url",
+    "more_images",
   ];
 
   const WP_TO_VERIFY = {
@@ -1233,6 +1234,65 @@
     );
   }
 
+  const pornpicsCache = new Map();
+
+  function buildPornpicsFallbackUrl(actressName, studioName) {
+    const actress = cleanText(actressName);
+    if (actress && actress.toLowerCase() !== "unknown") {
+      return `https://www.pornpics.de/?q=${encodeURIComponent(actress).replace(/%20/g, "+")}`;
+    }
+    const studio = cleanText(studioName);
+    if (studio) {
+      return `https://www.pornpics.de/?q=${encodeURIComponent(studio).replace(/%20/g, "+")}`;
+    }
+    return "https://www.pornpics.de/";
+  }
+
+  function isValidPornpicsUrl(url) {
+    try {
+      const parsed = new URL(url);
+      if (!/^https?:$/i.test(parsed.protocol) || !/pornpics\.de$/i.test(parsed.hostname)) {
+        return false;
+      }
+      if (/^\/(?:pornstars|channels)\/[^/]+\/?$/i.test(parsed.pathname)) {
+        return true;
+      }
+      return parsed.searchParams.has("q") && Boolean(parsed.searchParams.get("q"));
+    } catch {
+      return false;
+    }
+  }
+
+  async function findMoreImagesUrl(actressName, studioName) {
+    const rawActress = cleanText(actressName);
+    const actress = rawActress.toLowerCase() === "unknown" ? "" : rawActress;
+    const studio = cleanText(studioName);
+    const modelSlug = slugify(actress);
+    const studioSlug = slugify(studio);
+    const cacheKey = `${modelSlug}|${studioSlug}`;
+    if (pornpicsCache.has(cacheKey)) return pornpicsCache.get(cacheKey);
+
+    const candidates = [];
+    if (modelSlug) candidates.push(`https://www.pornpics.de/pornstars/${modelSlug}/`);
+    if (studioSlug) candidates.push(`https://www.pornpics.de/channels/${studioSlug}/`);
+
+    let resolved = "";
+    for (const candidate of candidates) {
+      const check = await sendMsg({ type: "CHECK_URL", url: candidate });
+      if (check?.ok && check.status === 200 && isValidPornpicsUrl(check.finalUrl)) {
+        resolved = check.finalUrl;
+        break;
+      }
+    }
+
+    if (!resolved) {
+      resolved = buildPornpicsFallbackUrl(actress, studio);
+    }
+
+    pornpicsCache.set(cacheKey, resolved);
+    return resolved;
+  }
+
   async function findPsmcdnProfileImage(slug) {
     if (!slug) return "";
     const underSlug = slug.replace(/-/g, "_");
@@ -1325,7 +1385,7 @@
       }
     }
 
-    // 3. Guarantee all 8 columns are non-empty
+    // 3. Guarantee all 9 columns are non-empty
     rec.studio_name = cleanText(rec.studio_name) || extractStudioName(rec.video_page_url || rec.video_preview_url);
     rec.actress_name = cleanText(rec.actress_name) || "Unknown";
     rec.category = normalizeCategory(rec.category);
@@ -1337,6 +1397,9 @@
     }
     if (!rec.video_thumbnail_url && rec.profile_image_url) {
       rec.video_thumbnail_url = rec.profile_image_url;
+    }
+    if (!cleanText(rec.more_images)) {
+      rec.more_images = await findMoreImagesUrl(rec.actress_name, rec.studio_name);
     }
     return rec;
   }

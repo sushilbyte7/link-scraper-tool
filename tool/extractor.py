@@ -61,6 +61,7 @@ CSV_FIELDS = [
     "video_title",
     "video_page_url",
     "video_preview_url",
+    "more_images",
 ]
 
 _WP_TO_VERIFY = {
@@ -177,8 +178,89 @@ def _enrich_from_sister_sites(rec: dict, session: requests.Session | None = None
     return finalize_record(rec)
 
 
+def _pornpics_fallback_url(actress_name: str = "", studio_name: str = "") -> str:
+    actress = _clean_text(actress_name)
+    if actress and actress.lower() != "unknown":
+        return f"https://www.pornpics.de/?q={re.sub(r'%20', '+', requests.utils.quote(actress))}"
+    studio = _clean_text(studio_name)
+    if studio:
+        return f"https://www.pornpics.de/?q={re.sub(r'%20', '+', requests.utils.quote(studio))}"
+    return "https://www.pornpics.de/"
+
+
+def _is_valid_pornpics_url(url: str) -> bool:
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or "pornpics.de" not in parsed.netloc.lower():
+        return False
+    path = parsed.path.lower()
+    if re.fullmatch(r"/(?:pornstars|channels)/[^/]+/?", path):
+        return True
+    return "q=" in parsed.query.lower()
+
+
+_PORNPICS_CACHE: dict[tuple[str, str], str] = {}
+
+
+def find_more_images_url(
+    actress_name: str = "",
+    studio_name: str = "",
+    session: requests.Session | None = None,
+) -> str:
+    actress = _clean_text(actress_name)
+    if actress.lower() == "unknown":
+        actress = ""
+    studio = _clean_text(studio_name)
+    model_slug = _slugify(actress)
+    studio_slug = _slugify(studio)
+    cache_key = (model_slug, studio_slug)
+    if cache_key in _PORNPICS_CACHE:
+        return _PORNPICS_CACHE[cache_key]
+
+    client = session or requests
+    candidates = []
+    if model_slug:
+        candidates.append(f"https://www.pornpics.de/pornstars/{model_slug}/")
+    if studio_slug:
+        candidates.append(f"https://www.pornpics.de/channels/{studio_slug}/")
+
+    resolved = ""
+    for candidate in candidates:
+        try:
+            r = client.head(candidate, headers=HEADERS, timeout=8, allow_redirects=True)
+            if r.status_code == 200 and _is_valid_pornpics_url(r.url):
+                resolved = r.url
+                break
+        except Exception:
+            continue
+
+    if not resolved:
+        resolved = _pornpics_fallback_url(actress, studio)
+
+    _PORNPICS_CACHE[cache_key] = resolved
+    return resolved
+
+
+def _attach_more_images(rec: dict, session: requests.Session | None = None) -> dict:
+    out = finalize_record(rec)
+    existing = str(rec.get("more_images") or "").strip()
+    if not existing:
+        out["more_images"] = find_more_images_url(
+            out.get("actress_name", ""),
+            out.get("studio_name", ""),
+            session=session,
+        )
+    else:
+        out["more_images"] = existing
+    return out
+
+
+def _attach_more_images_to_all(items: list[dict]) -> list[dict]:
+    session = requests.Session()
+    return [_attach_more_images(item, session=session) for item in items]
+
+
 def finalize_record(rec: dict) -> dict:
-    """Guarantee all 8 CSV columns are populated with real values or clean fallbacks."""
+    """Guarantee all 9 CSV columns are populated with real values or clean fallbacks."""
     out = dict(rec)
     out["video_page_url"] = str(out.get("video_page_url") or out.get("video_preview_url") or "").strip()
     out["video_preview_url"] = str(out.get("video_preview_url") or out["video_page_url"]).strip()
@@ -198,6 +280,9 @@ def finalize_record(rec: dict) -> dict:
         thumb = prof
     out["profile_image_url"] = prof
     out["video_thumbnail_url"] = thumb
+    out["more_images"] = str(out.get("more_images") or "").strip() or _pornpics_fallback_url(
+        out["actress_name"], out["studio_name"]
+    )
     return out
 
 
@@ -432,6 +517,7 @@ def _make_record(
     video_page_url: str = "",
     video_preview_url: str = "",
     studio_name: str = "",
+    more_images: str = "",
 ) -> dict:
     page_url = (video_page_url or "").strip()
     preview_url = (video_preview_url or "").strip()
@@ -444,6 +530,7 @@ def _make_record(
         "video_title": _clean_text(video_title),
         "video_page_url": page_url,
         "video_preview_url": preview_url,
+        "more_images": (more_images or "").strip(),
     }
 
 
@@ -1650,7 +1737,7 @@ def extract_with_ytdlp(url: str) -> list[dict]:
 
 
 def extract_single_video(url: str, hint: dict | None = None) -> dict:
-    """Extract all 8 CSV fields for a single selected video page, preserving card hints."""
+    """Extract all 9 CSV fields for a single selected video page, preserving card hints."""
     clean_url = validate_url(url)
     hint = hint or {}
 
@@ -1662,6 +1749,7 @@ def extract_single_video(url: str, hint: dict | None = None) -> dict:
         video_title=str(hint.get("video_title", "") or ""),
         video_page_url=clean_url,
         video_preview_url=str(hint.get("video_preview_url", "") or ""),
+        more_images=str(hint.get("more_images", "") or ""),
     )
 
     resp = requests.get(clean_url, headers=HEADERS, timeout=20)
@@ -1673,16 +1761,16 @@ def extract_single_video(url: str, hint: dict | None = None) -> dict:
             "record": base_record,
             "actress_href": str(hint.get("actress_href", "") or ""),
         }
-        return _enrich_project1_detail(entry, resp.text, resp.url)
+        return _attach_more_images(_enrich_project1_detail(entry, resp.text, resp.url))
 
     if soup.select_one("a.cast-pill--f") or soup.select_one(".single-keywords-nav") or soup.select_one(".nv5-shell[data-nv5]"):
-        return _enrich_from_sister_sites(_enrich_wp_detail({"record": base_record}, resp.text, resp.url))
+        return _attach_more_images(_enrich_from_sister_sites(_enrich_wp_detail({"record": base_record}, resp.text, resp.url)))
 
     if soup.select_one("a.cast-card") or "/verify/movies/" in resp.url.lower():
-        return _enrich_from_sister_sites(_enrich_teamskeet_verify_detail({"record": base_record}, resp.text, resp.url))
+        return _attach_more_images(_enrich_from_sister_sites(_enrich_teamskeet_verify_detail({"record": base_record}, resp.text, resp.url)))
 
     if soup.select_one("video.vjs-tech") or soup.select_one("a.content-pane-performer.model") or "/video/watch/" in resp.url.lower():
-        return finalize_record(_enrich_edgecms_detail({"record": base_record}, resp.text, resp.url))
+        return _attach_more_images(finalize_record(_enrich_edgecms_detail({"record": base_record}, resp.text, resp.url)))
 
     found = extract_from_html(resp.url, resp.text)
     if found:
@@ -1692,9 +1780,9 @@ def extract_single_video(url: str, hint: dict | None = None) -> dict:
                 item[key] = base_record[key]
         item["video_page_url"] = item.get("video_page_url") or clean_url
         item["category"] = _normalize_category(item.get("category"))
-        return item
+        return _attach_more_images(item)
 
-    return base_record
+    return _attach_more_images(base_record)
 
 
 def extract_videos(
@@ -1707,11 +1795,11 @@ def extract_videos(
     max_pages = max(1, min(int(max_pages or 20), 100))
 
     if mode == "ytdlp":
-        return clean_url, extract_with_ytdlp(clean_url), {}
+        return clean_url, _attach_more_images_to_all(extract_with_ytdlp(clean_url)), {}
     if mode == "crawl":
         items, stats = extract_by_crawling(clean_url, max_pages=max_pages, url_filter=url_filter)
-        return clean_url, items, stats
+        return clean_url, _attach_more_images_to_all(items), stats
     if mode == "browser":
         items, stats = extract_with_browser(clean_url, max_pages=max_pages, url_filter=url_filter)
-        return clean_url, items, stats
-    return clean_url, extract_from_html(clean_url), {"pages_scanned": 1}
+        return clean_url, _attach_more_images_to_all(items), stats
+    return clean_url, _attach_more_images_to_all(extract_from_html(clean_url)), {"pages_scanned": 1}

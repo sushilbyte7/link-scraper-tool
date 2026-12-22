@@ -182,6 +182,7 @@
               <th>video_title</th>
               <th>video_page_url</th>
               <th>video_preview_url</th>
+              <th>more_images</th>
             </tr>
           </thead>
           <tbody id="results-body"></tbody>
@@ -261,7 +262,8 @@
           makeLinkCell(v.video_thumbnail_url),
           tdTitle,
           makeLinkCell(v.video_page_url),
-          makeLinkCell(v.video_preview_url)
+          makeLinkCell(v.video_preview_url),
+          makeLinkCell(v.more_images)
         );
         resultsBody.appendChild(tr);
       });
